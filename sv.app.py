@@ -9,6 +9,7 @@ st.set_page_config(page_title="Stock Verification - View & Admin", layout="wide"
 
 FOLDER_MIME = "application/vnd.google-apps.folder"
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+GSHEET_MIME = "application/vnd.google-apps.spreadsheet"
 
 DEFAULT_ACC_COL = "Accession Number - Total"
 DEFAULT_CHK_COL = "Current Checke out Books"
@@ -52,36 +53,60 @@ def list_year_folders(root_folder_id: str, _cache_bust: int = 0) -> dict[str, st
     )
     results = (
         service.files()
-        .list(q=query, fields="files(id, name)", pageSize=100)
+        .list(q=query, fields="files(id, name)", pageSize=100, supportsAllDrives=True, includeItemsFromAllDrives=True)
         .execute()
     )
     folders = {item["name"]: item["id"] for item in results.get("files", [])}
     return dict(sorted(folders.items(), reverse=True))
 
 
-@st.cache_data(ttl=3600, show_spinner="Loading Excel files for selected year...")
-def fetch_year_xlsx_files(year_folder_id: str, _cache_bust: int = 0) -> dict[str, bytes]:
+@st.cache_data(ttl=3600, show_spinner="Loading spreadsheets for selected year...")
+def fetch_year_xlsx_files(year_folder_id: str, _cache_bust: int = 0) -> tuple[dict[str, bytes], list[str]]:
     service = get_drive_service()
-    query = (
-        f"'{year_folder_id}' in parents and trashed = false and "
-        f"mimeType = '{XLSX_MIME}'"
-    )
+    query = f"'{year_folder_id}' in parents and trashed = false"
     results = (
         service.files()
-        .list(q=query, fields="files(id, name, modifiedTime)", pageSize=100)
+        .list(
+            q=query,
+            fields="files(id, name, mimeType, modifiedTime)",
+            pageSize=100,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        )
         .execute()
     )
-    files_data = {}
+
+    files_data: dict[str, bytes] = {}
+    other_items: list[str] = []
+
     for item in results.get("files", []):
-        request = service.files().get_media(fileId=item["id"])
+        name = item["name"]
+        mime = item.get("mimeType", "")
         fh = io.BytesIO()
-        downloader = MediaIoBaseDownload(fh, request)
-        done = False
-        while not done:
-            _, done = downloader.next_chunk()
-        fh.seek(0)
-        files_data[item["name"]] = fh.getvalue()
-    return dict(sorted(files_data.items()))
+
+        if mime == XLSX_MIME or name.lower().endswith(".xlsx"):
+            request = service.files().get_media(fileId=item["id"], supportsAllDrives=True)
+            downloader = MediaIoBaseDownload(fh, request)
+            done = False
+            while not done:
+                _, done = downloader.next_chunk()
+            fh.seek(0)
+            files_data[name] = fh.getvalue()
+
+        elif mime == GSHEET_MIME:
+            request = service.files().export_media(fileId=item["id"], mimeType=XLSX_MIME)
+            downloader = MediaIoBaseDownload(fh, request)
+            done = False
+            while not done:
+                _, done = downloader.next_chunk()
+            fh.seek(0)
+            out_name = name if name.lower().endswith(".xlsx") else f"{name}.xlsx"
+            files_data[out_name] = fh.getvalue()
+
+        else:
+            other_items.append(f"{name} ({mime})")
+
+    return dict(sorted(files_data.items())), other_items
 
 
 @st.cache_data(ttl=3600, show_spinner="Reading Excel sheet names...")
@@ -202,7 +227,7 @@ with nav2:
 st.divider()
 
 # ==========================================
-# ADMIN PAGE (Year Folder, File & Sheet Setup)
+# ADMIN PAGE
 # ==========================================
 if st.session_state.active_page == "Admin Page":
     st.title("Admin Page — Stock Verification Setup")
@@ -248,11 +273,13 @@ if st.session_state.active_page == "Admin Page":
     )
     selected_year = st.selectbox("Select Year Folder", year_list, index=default_year_idx)
 
-    year_files = fetch_year_xlsx_files(
+    year_files, other_items = fetch_year_xlsx_files(
         year_folders[selected_year], _cache_bust=st.session_state.cache_bust
     )
     if not year_files:
-        st.warning(f"No .xlsx files found inside year folder '{selected_year}'.")
+        st.warning(f"No spreadsheets found inside year folder '{selected_year}'.")
+        if other_items:
+            st.info("Other items found in this folder: " + ", ".join(other_items))
         st.stop()
 
     file_choices = ["-- None --"] + list(year_files.keys())
@@ -359,7 +386,7 @@ if st.session_state.active_page == "Admin Page":
         st.rerun()
 
 # ==========================================
-# VIEW PAGE (Audit Results & Excel Export)
+# VIEW PAGE
 # ==========================================
 else:
     st.title("View Page — Stock Verification & Missing Books")
@@ -389,7 +416,7 @@ else:
         )
         st.stop()
 
-    year_files = fetch_year_xlsx_files(
+    year_files, _ = fetch_year_xlsx_files(
         year_folders[cfg["year_name"]], _cache_bust=st.session_state.cache_bust
     )
     if cfg["acc_file"] not in year_files or cfg["scan_file"] not in year_files:
