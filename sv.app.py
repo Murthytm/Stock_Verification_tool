@@ -5,8 +5,7 @@ from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 
-st.set_page_config(page_title="Cloud Stock Verification Tool", layout="wide")
-st.title("Library Stock Verification & Missing Books Identifier")
+st.set_page_config(page_title="Stock Verification - View & Admin", layout="wide")
 
 
 def clean_id(series: pd.Series) -> pd.Series:
@@ -27,7 +26,7 @@ def get_drive_service():
     return build("drive", "v3", credentials=creds, cache_discovery=False)
 
 
-@st.cache_data(ttl=3600, show_spinner="Fetching Excel files from Google Drive...")
+@st.cache_data(ttl=3600, show_spinner="Loading Excel files from Google Drive...")
 def fetch_drive_xlsx_files(folder_id: str, _cache_bust: int = 0) -> dict[str, bytes]:
     service = get_drive_service()
     query = (
@@ -36,7 +35,7 @@ def fetch_drive_xlsx_files(folder_id: str, _cache_bust: int = 0) -> dict[str, by
     )
     results = (
         service.files()
-        .list(q=query, fields="files(id, name, modifiedTime)", pageSize=50)
+        .list(q=query, fields="files(id, name, modifiedTime)", pageSize=100)
         .execute()
     )
     files_data = {}
@@ -56,80 +55,27 @@ def bytes_to_df(raw_bytes: bytes) -> pd.DataFrame:
     return pd.read_excel(io.BytesIO(raw_bytes), dtype=str)
 
 
-if "cache_bust" not in st.session_state:
-    st.session_state.cache_bust = 0
-if "admin_unlocked" not in st.session_state:
-    st.session_state.admin_unlocked = False
-
-with st.sidebar:
-    st.header("Admin Data Refresh")
-    passcode_input = st.text_input("Admin Passcode", type="password")
-    if st.button("Unlock Admin Controls"):
-        expected_code = st.secrets.get("ADMIN_PASSCODE", "")
-        if expected_code and passcode_input == expected_code:
-            st.session_state.admin_unlocked = True
-            st.success("Admin access unlocked.")
-        else:
-            st.session_state.admin_unlocked = False
-            st.error("Invalid passcode.")
-
-    if st.session_state.admin_unlocked:
-        if st.button("Refresh Drive Cache Now"):
-            fetch_drive_xlsx_files.clear()
-            st.session_state.cache_bust += 1
-            st.rerun()
-
-    st.header("1. Select Source Files")
-    drive_files = {}
-    folder_id = st.secrets.get("GDRIVE_FOLDER_ID", "")
-    if folder_id and "gcp_service_account" in st.secrets:
-        try:
-            drive_files = fetch_drive_xlsx_files(
-                folder_id, _cache_bust=st.session_state.cache_bust
-            )
-        except Exception as exc:
-            st.warning(f"Google Drive read issue: {exc}")
-
-    file_names = sorted(drive_files.keys())
-
-    def pick_source(label: str, fallback_key: str):
-        if file_names:
-            choice = st.selectbox(label, options=["-- Upload Manually --"] + file_names, key=f"sel_{fallback_key}")
-            if choice != "-- Upload Manually --":
-                return bytes_to_df(drive_files[choice]), choice
-        up = st.file_uploader(f"{label} (.xlsx)", type=["xlsx"], key=f"up_{fallback_key}")
-        if up is not None:
-            return pd.read_excel(up, dtype=str), up.name
-        return pd.DataFrame(), None
-
-    df_acc, acc_name = pick_source("e-Accession Register", "acc")
-    df_chk, chk_name = pick_source("Checked-Out Books", "chk")
-    df_weed, weed_name = pick_source("Weed-Out Books", "weed")
-    df_scan, scan_name = pick_source("Physically Scanned Books", "scan")
-
-if not df_acc.empty and not df_scan.empty:
-    st.subheader("2. Map Accession Number / Barcode Columns")
-    c1, c2, c3, c4 = st.columns(4)
-    with c1:
-        acc_col = st.selectbox("e-Accession ID Column", df_acc.columns)
-    with c2:
-        scan_col = st.selectbox("Physical Scan ID Column", df_scan.columns)
-    with c3:
-        chk_col = st.selectbox("Checked-Out ID Column", df_chk.columns) if not df_chk.empty else None
-    with c4:
-        weed_col = st.selectbox("Weed-Out ID Column", df_weed.columns) if not df_weed.empty else None
-
-    df_acc_clean = df_acc.copy()
-    df_acc_clean["_KEY"] = clean_id(df_acc_clean[acc_col])
-    df_acc_clean = df_acc_clean[df_acc_clean["_KEY"] != ""].drop_duplicates(subset=["_KEY"])
+def run_reconciliation(
+    df_acc: pd.DataFrame,
+    acc_col: str,
+    df_scan: pd.DataFrame,
+    scan_col: str,
+    df_chk: pd.DataFrame,
+    chk_col: str | None,
+    df_weed: pd.DataFrame,
+    weed_col: str | None,
+):
+    acc_clean = df_acc.copy()
+    acc_clean["_KEY"] = clean_id(acc_clean[acc_col])
+    acc_clean = acc_clean[acc_clean["_KEY"] != ""].drop_duplicates(subset=["_KEY"])
 
     scanned_set = set(clean_id(df_scan[scan_col])) - {""}
-    checked_out_set = set(clean_id(df_chk[chk_col])) - {""} if chk_col else set()
-    weeded_set = set(clean_id(df_weed[weed_col])) - {""} if weed_col else set()
+    checked_set = set(clean_id(df_chk[chk_col])) - {""} if (not df_chk.empty and chk_col) else set()
+    weeded_set = set(clean_id(df_weed[weed_col])) - {""} if (not df_weed.empty and weed_col) else set()
 
     def classify_book(key: str) -> str:
         is_scanned = key in scanned_set
-        is_checked = key in checked_out_set
+        is_checked = key in checked_set
         is_weeded = key in weeded_set
 
         if is_scanned and is_weeded:
@@ -144,24 +90,200 @@ if not df_acc.empty and not df_scan.empty:
             return "Accounted: Checked Out"
         return "Missing / Untraced"
 
-    df_acc_clean["Verification_Status"] = df_acc_clean["_KEY"].apply(classify_book)
+    acc_clean["Verification_Status"] = acc_clean["_KEY"].apply(classify_book)
 
-    master_set = set(df_acc_clean["_KEY"])
+    master_set = set(acc_clean["_KEY"])
     unregistered_ids = sorted(scanned_set - master_set)
-    df_unregistered = pd.DataFrame(
+    df_unreg = pd.DataFrame(
         {
             "Scanned_ID": unregistered_ids,
             "Verification_Status": "Unregistered Barcode (Not in Accession Register)",
         }
     )
+    return acc_clean, df_unreg
 
-    st.subheader("3. Stock Verification Summary")
-    total_books = len(df_acc_clean)
-    verified_cnt = (df_acc_clean["Verification_Status"] == "Verified: Present on Shelf").sum()
-    checked_cnt = (df_acc_clean["Verification_Status"] == "Accounted: Checked Out").sum()
-    weeded_cnt = (df_acc_clean["Verification_Status"] == "Accounted: Weeded Out").sum()
-    missing_cnt = (df_acc_clean["Verification_Status"] == "Missing / Untraced").sum()
-    anomaly_cnt = df_acc_clean["Verification_Status"].str.startswith("Anomaly").sum()
+
+# Session state defaults
+if "cache_bust" not in st.session_state:
+    st.session_state.cache_bust = 0
+if "admin_authenticated" not in st.session_state:
+    st.session_state.admin_authenticated = False
+if "active_page" not in st.session_state:
+    st.session_state.active_page = "View Page"
+if "drive_config" not in st.session_state:
+    st.session_state.drive_config = {
+        "acc_file": None,
+        "acc_col": None,
+        "chk_file": None,
+        "chk_col": None,
+        "weed_file": None,
+        "weed_col": None,
+        "scan_file": None,
+        "scan_col": None,
+    }
+
+# Load files from Google Drive
+folder_id = st.secrets.get("GDRIVE_FOLDER_ID", "")
+drive_files = {}
+drive_error = None
+if folder_id and "gcp_service_account" in st.secrets:
+    try:
+        drive_files = fetch_drive_xlsx_files(folder_id, _cache_bust=st.session_state.cache_bust)
+    except Exception as exc:
+        drive_error = str(exc)
+else:
+    drive_error = "Missing GDRIVE_FOLDER_ID or gcp_service_account in st.secrets."
+
+file_options = ["-- None --"] + sorted(drive_files.keys())
+
+# Top Page Switcher
+col_nav1, col_nav2, _ = st.columns([1.2, 1.2, 4.6])
+with col_nav1:
+    if st.button("View Page", use_container_width=True):
+        st.session_state.active_page = "View Page"
+with col_nav2:
+    if st.button("Admin Page", use_container_width=True):
+        st.session_state.active_page = "Admin Page"
+
+st.divider()
+
+# ==========================================
+# ADMIN PAGE (File Mapping & Cache Control)
+# ==========================================
+if st.session_state.active_page == "Admin Page":
+    st.title("Admin Page — Stock Verification Configuration")
+
+    if not st.session_state.admin_authenticated:
+        passcode = st.text_input("Enter Admin Passcode", type="password")
+        if st.button("Login as Admin"):
+            expected = st.secrets.get("ADMIN_PASSCODE", "")
+            if expected and passcode == expected:
+                st.session_state.admin_authenticated = True
+                st.rerun()
+            else:
+                st.error("Incorrect admin passcode.")
+        st.stop()
+
+    col_top1, col_top2 = st.columns([2, 1])
+    with col_top1:
+        st.success("Admin session active.")
+    with col_top2:
+        if st.button("Lock Admin Page"):
+            st.session_state.admin_authenticated = False
+            st.rerun()
+
+    if drive_error:
+        st.error(f"Google Drive connection issue: {drive_error}")
+        st.stop()
+
+    if st.button("Refresh Files from Google Drive"):
+        fetch_drive_xlsx_files.clear()
+        st.session_state.cache_bust += 1
+        st.rerun()
+
+    if not drive_files:
+        st.warning("No .xlsx files found in the connected Google Drive folder.")
+        st.stop()
+
+    cfg = st.session_state.drive_config
+
+    def idx_for(saved_name):
+        return file_options.index(saved_name) if saved_name in file_options else 0
+
+    c1, c2 = st.columns(2)
+    with c1:
+        acc_file = st.selectbox("1. e-Accession Register (.xlsx)", file_options, index=idx_for(cfg["acc_file"]))
+        acc_df = bytes_to_df(drive_files[acc_file]) if acc_file != "-- None --" else pd.DataFrame()
+        acc_cols = list(acc_df.columns) if not acc_df.empty else []
+        acc_col = st.selectbox(
+            "e-Accession ID Column",
+            acc_cols,
+            index=acc_cols.index(cfg["acc_col"]) if cfg["acc_col"] in acc_cols else 0,
+        ) if acc_cols else None
+
+        chk_file = st.selectbox("2. Checked-Out Books (.xlsx)", file_options, index=idx_for(cfg["chk_file"]))
+        chk_df = bytes_to_df(drive_files[chk_file]) if chk_file != "-- None --" else pd.DataFrame()
+        chk_cols = list(chk_df.columns) if not chk_df.empty else []
+        chk_col = st.selectbox(
+            "Checked-Out ID Column",
+            chk_cols,
+            index=chk_cols.index(cfg["chk_col"]) if cfg["chk_col"] in chk_cols else 0,
+        ) if chk_cols else None
+
+    with c2:
+        weed_file = st.selectbox("3. Weed-Out Books (.xlsx)", file_options, index=idx_for(cfg["weed_file"]))
+        weed_df = bytes_to_df(drive_files[weed_file]) if weed_file != "-- None --" else pd.DataFrame()
+        weed_cols = list(weed_df.columns) if not weed_df.empty else []
+        weed_col = st.selectbox(
+            "Weed-Out ID Column",
+            weed_cols,
+            index=weed_cols.index(cfg["weed_col"]) if cfg["weed_col"] in weed_cols else 0,
+        ) if weed_cols else None
+
+        scan_file = st.selectbox("4. Physically Scanned Books (.xlsx)", file_options, index=idx_for(cfg["scan_file"]))
+        scan_df = bytes_to_df(drive_files[scan_file]) if scan_file != "-- None --" else pd.DataFrame()
+        scan_cols = list(scan_df.columns) if not scan_df.empty else []
+        scan_col = st.selectbox(
+            "Physical Scan ID Column",
+            scan_cols,
+            index=scan_cols.index(cfg["scan_col"]) if cfg["scan_col"] in scan_cols else 0,
+        ) if scan_cols else None
+
+    if st.button("Save Configuration & Open View Page", type="primary"):
+        st.session_state.drive_config = {
+            "acc_file": None if acc_file == "-- None --" else acc_file,
+            "acc_col": acc_col,
+            "chk_file": None if chk_file == "-- None --" else chk_file,
+            "chk_col": chk_col,
+            "weed_file": None if weed_file == "-- None --" else weed_file,
+            "weed_col": weed_col,
+            "scan_file": None if scan_file == "-- None --" else scan_file,
+            "scan_col": scan_col,
+        }
+        st.session_state.active_page = "View Page"
+        st.rerun()
+
+# ==========================================
+# VIEW PAGE (Results, Filters & Audit Export)
+# ==========================================
+else:
+    st.title("View Page — Stock Verification & Missing Books")
+
+    if drive_error:
+        st.error(f"Google Drive connection issue: {drive_error}")
+        st.stop()
+
+    cfg = st.session_state.drive_config
+    if not cfg["acc_file"] or not cfg["scan_file"] or not cfg["acc_col"] or not cfg["scan_col"]:
+        st.info("Open the **Admin Page** and select the **e-Accession Register** and **Physically Scanned Books** files from Google Drive to run verification.")
+        st.stop()
+
+    if cfg["acc_file"] not in drive_files or cfg["scan_file"] not in drive_files:
+        st.warning("One or more configured Google Drive files were renamed or removed. Refresh files on the **Admin Page**.")
+        st.stop()
+
+    df_acc = bytes_to_df(drive_files[cfg["acc_file"]])
+    df_scan = bytes_to_df(drive_files[cfg["scan_file"]])
+    df_chk = bytes_to_df(drive_files[cfg["chk_file"]]) if cfg["chk_file"] in drive_files else pd.DataFrame()
+    df_weed = bytes_to_df(drive_files[cfg["weed_file"]]) if cfg["weed_file"] in drive_files else pd.DataFrame()
+
+    reconciled_df, df_unreg = run_reconciliation(
+        df_acc=df_acc,
+        acc_col=cfg["acc_col"],
+        df_scan=df_scan,
+        scan_col=cfg["scan_col"],
+        df_chk=df_chk,
+        chk_col=cfg["chk_col"],
+        df_weed=df_weed,
+        weed_col=cfg["weed_col"],
+    )
+
+    total_books = len(reconciled_df)
+    verified_cnt = (reconciled_df["Verification_Status"] == "Verified: Present on Shelf").sum()
+    checked_cnt = (reconciled_df["Verification_Status"] == "Accounted: Checked Out").sum()
+    weeded_cnt = (reconciled_df["Verification_Status"] == "Accounted: Weeded Out").sum()
+    missing_cnt = (reconciled_df["Verification_Status"] == "Missing / Untraced").sum()
+    anomaly_cnt = reconciled_df["Verification_Status"].str.startswith("Anomaly").sum()
 
     k1, k2, k3, k4, k5, k6 = st.columns(6)
     k1.metric("Total Accessioned", f"{total_books:,}")
@@ -169,48 +291,47 @@ if not df_acc.empty and not df_scan.empty:
     k3.metric("Checked Out", f"{checked_cnt:,}")
     k4.metric("Weeded Out", f"{weeded_cnt:,}")
     k5.metric("Missing / Untraced", f"{missing_cnt:,}")
-    k6.metric("Anomalies / Unregistered", f"{anomaly_cnt + len(df_unregistered):,}")
+    k6.metric("Anomalies / Unregistered", f"{anomaly_cnt + len(df_unreg):,}")
 
-    st.subheader("4. Inspect & Export Audit Report")
     status_filter = st.selectbox(
-        "Filter Status",
-        ["All"] + sorted(df_acc_clean["Verification_Status"].unique().tolist()),
+        "Filter by Verification Status",
+        ["All"] + sorted(reconciled_df["Verification_Status"].unique().tolist()),
     )
-    view_df = df_acc_clean.drop(columns=["_KEY"])
+
+    view_df = reconciled_df.drop(columns=["_KEY"])
     if status_filter != "All":
         view_df = view_df[view_df["Verification_Status"] == status_filter]
-    st.dataframe(view_df, use_container_width=True, height=380)
 
-    if not df_unregistered.empty:
-        with st.expander(f"Unregistered Scanned Barcodes ({len(df_unregistered)})"):
-            st.dataframe(df_unregistered, use_container_width=True)
+    st.dataframe(view_df, use_container_width=True, height=400)
 
-    buffer = io.BytesIO()
-    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+    if not df_unreg.empty:
+        with st.expander(f"Unregistered Scanned Barcodes ({len(df_unreg)})"):
+            st.dataframe(df_unreg, use_container_width=True)
+
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
         summary_df = (
-            df_acc_clean["Verification_Status"]
+            reconciled_df["Verification_Status"]
             .value_counts()
             .rename_axis("Status")
             .reset_index(name="Book_Count")
         )
         summary_df.to_excel(writer, sheet_name="Audit_Summary", index=False)
-        df_acc_clean[df_acc_clean["Verification_Status"] == "Missing / Untraced"].drop(
+        reconciled_df[reconciled_df["Verification_Status"] == "Missing / Untraced"].drop(
             columns=["_KEY"]
         ).to_excel(writer, sheet_name="Missing_Books", index=False)
-        df_acc_clean[df_acc_clean["Verification_Status"].str.startswith("Anomaly")].drop(
+        reconciled_df[reconciled_df["Verification_Status"].str.startswith("Anomaly")].drop(
             columns=["_KEY"]
         ).to_excel(writer, sheet_name="Anomalies", index=False)
-        if not df_unregistered.empty:
-            df_unregistered.to_excel(writer, sheet_name="Unregistered_Scans", index=False)
-        df_acc_clean.drop(columns=["_KEY"]).to_excel(
+        if not df_unreg.empty:
+            df_unreg.to_excel(writer, sheet_name="Unregistered_Scans", index=False)
+        reconciled_df.drop(columns=["_KEY"]).to_excel(
             writer, sheet_name="Full_Reconciliation", index=False
         )
 
     st.download_button(
         label="Download Stock Verification Excel Report",
-        data=buffer.getvalue(),
+        data=output.getvalue(),
         file_name="Stock_Verification_Audit_Report.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
-else:
-    st.info("Select or upload at least the **e-Accession Register** and **Physically Scanned Books** files to run reconciliation.")
