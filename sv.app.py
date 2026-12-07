@@ -53,7 +53,13 @@ def list_year_folders(root_folder_id: str, _cache_bust: int = 0) -> dict[str, st
     )
     results = (
         service.files()
-        .list(q=query, fields="files(id, name)", pageSize=100, supportsAllDrives=True, includeItemsFromAllDrives=True)
+        .list(
+            q=query,
+            fields="files(id, name)",
+            pageSize=100,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        )
         .execute()
     )
     folders = {item["name"]: item["id"] for item in results.get("files", [])}
@@ -61,7 +67,9 @@ def list_year_folders(root_folder_id: str, _cache_bust: int = 0) -> dict[str, st
 
 
 @st.cache_data(ttl=3600, show_spinner="Loading spreadsheets for selected year...")
-def fetch_year_xlsx_files(year_folder_id: str, _cache_bust: int = 0) -> tuple[dict[str, bytes], list[str]]:
+def fetch_year_xlsx_files(
+    year_folder_id: str, _cache_bust: int = 0
+) -> tuple[dict[str, bytes], list[str]]:
     service = get_drive_service()
     query = f"'{year_folder_id}' in parents and trashed = false"
     results = (
@@ -119,6 +127,60 @@ def load_xlsx_sheet(raw_bytes: bytes, sheet_name: str) -> pd.DataFrame:
     return pd.read_excel(
         io.BytesIO(raw_bytes), sheet_name=sheet_name, dtype=str, engine="openpyxl"
     )
+
+
+def build_select_all_config(selected_year: str, year_files: dict[str, bytes]) -> dict:
+    names = list(year_files.keys())
+
+    def match_file(keywords: list[str], fallback_idx: int) -> str | None:
+        if not names:
+            return None
+        for name in names:
+            low = name.lower()
+            if any(k in low for k in keywords):
+                return name
+        return names[min(fallback_idx, len(names) - 1)]
+
+    def sheet_and_col(fname: str | None, preferred_col: str):
+        if not fname or fname not in year_files:
+            return None, preferred_col
+        sheets = get_sheet_names(year_files[fname])
+        sname = sheets[0] if sheets else None
+        if not sname:
+            return None, preferred_col
+        df = load_xlsx_sheet(year_files[fname], sname)
+        cols = list(df.columns)
+        if not cols:
+            return sname, preferred_col
+        c_idx = resolve_col_index(cols, preferred_col, None)
+        return sname, cols[c_idx]
+
+    acc_f = match_file(["accession", "master", "e-acc", "e_acc"], 0)
+    chk_f = match_file(["check", "issue", "circ"], 1)
+    weed_f = match_file(["weed", "withdraw", "discard"], 2)
+    scan_f = match_file(["scan", "physical", "stock", "verify", "audit"], 3)
+
+    acc_s, acc_c = sheet_and_col(acc_f, DEFAULT_ACC_COL)
+    chk_s, chk_c = sheet_and_col(chk_f, DEFAULT_CHK_COL)
+    weed_s, weed_c = sheet_and_col(weed_f, DEFAULT_WEED_COL)
+    scan_s, scan_c = sheet_and_col(scan_f, DEFAULT_ACC_COL)
+
+    return {
+        "selection_mode": "Select All",
+        "year_name": selected_year,
+        "acc_file": acc_f,
+        "acc_sheet": acc_s,
+        "acc_col": acc_c,
+        "chk_file": chk_f,
+        "chk_sheet": chk_s,
+        "chk_col": chk_c,
+        "weed_file": weed_f,
+        "weed_sheet": weed_s,
+        "weed_col": weed_c,
+        "scan_file": scan_f,
+        "scan_sheet": scan_s,
+        "scan_col": scan_c,
+    }
 
 
 def run_reconciliation(
@@ -186,6 +248,7 @@ if "active_page" not in st.session_state:
     st.session_state.active_page = "View Page"
 if "audit_config" not in st.session_state:
     st.session_state.audit_config = {
+        "selection_mode": "As Required",
         "year_name": None,
         "acc_file": None,
         "acc_sheet": None,
@@ -271,7 +334,23 @@ if st.session_state.active_page == "Admin Page":
     default_year_idx = (
         year_list.index(cfg["year_name"]) if cfg["year_name"] in year_list else 0
     )
-    selected_year = st.selectbox("Select Year Folder", year_list, index=default_year_idx)
+
+    col_y, col_m = st.columns(2)
+    with col_y:
+        selected_year = st.selectbox("Select Year Folder", year_list, index=default_year_idx)
+    with col_m:
+        mode_options = ["As Required", "Select All"]
+        default_mode_idx = (
+            mode_options.index(cfg.get("selection_mode", "As Required"))
+            if cfg.get("selection_mode") in mode_options
+            else 0
+        )
+        selection_mode = st.radio(
+            "Selection Mode",
+            mode_options,
+            index=default_mode_idx,
+            horizontal=True,
+        )
 
     year_files, other_items = fetch_year_xlsx_files(
         year_folders[selected_year], _cache_bust=st.session_state.cache_bust
@@ -281,6 +360,16 @@ if st.session_state.active_page == "Admin Page":
         if other_items:
             st.info("Other items found in this folder: " + ", ".join(other_items))
         st.stop()
+
+    if selection_mode == "Select All":
+        auto_cfg = build_select_all_config(selected_year, year_files)
+        st.info(
+            "All available files and default sheets/columns for "
+            f"**{selected_year}** are pre-selected below. Adjust any field if needed, then click Save."
+        )
+        eff_cfg = auto_cfg
+    else:
+        eff_cfg = cfg
 
     file_choices = ["-- None --"] + list(year_files.keys())
 
@@ -324,50 +413,51 @@ if st.session_state.active_page == "Admin Page":
         acc_file, acc_sheet, acc_col = render_source_picker(
             "1. e-Accession Register",
             DEFAULT_ACC_COL,
-            "acc_file",
-            "acc_sheet",
-            "acc_col",
-            cfg["acc_file"],
-            cfg["acc_sheet"],
-            cfg["acc_col"],
+            f"acc_file_{selection_mode}_{selected_year}",
+            f"acc_sheet_{selection_mode}_{selected_year}",
+            f"acc_col_{selection_mode}_{selected_year}",
+            eff_cfg["acc_file"],
+            eff_cfg["acc_sheet"],
+            eff_cfg["acc_col"],
         )
         st.divider()
         chk_file, chk_sheet, chk_col = render_source_picker(
             "2. Current Checked-Out Books",
             DEFAULT_CHK_COL,
-            "chk_file",
-            "chk_sheet",
-            "chk_col",
-            cfg["chk_file"],
-            cfg["chk_sheet"],
-            cfg["chk_col"],
+            f"chk_file_{selection_mode}_{selected_year}",
+            f"chk_sheet_{selection_mode}_{selected_year}",
+            f"chk_col_{selection_mode}_{selected_year}",
+            eff_cfg["chk_file"],
+            eff_cfg["chk_sheet"],
+            eff_cfg["chk_col"],
         )
 
     with col_right:
         weed_file, weed_sheet, weed_col = render_source_picker(
             "3. Weeded-Out Books",
             DEFAULT_WEED_COL,
-            "weed_file",
-            "weed_sheet",
-            "weed_col",
-            cfg["weed_file"],
-            cfg["weed_sheet"],
-            cfg["weed_col"],
+            f"weed_file_{selection_mode}_{selected_year}",
+            f"weed_sheet_{selection_mode}_{selected_year}",
+            f"weed_col_{selection_mode}_{selected_year}",
+            eff_cfg["weed_file"],
+            eff_cfg["weed_sheet"],
+            eff_cfg["weed_col"],
         )
         st.divider()
         scan_file, scan_sheet, scan_col = render_source_picker(
             "4. Physically Scanned Books",
             DEFAULT_ACC_COL,
-            "scan_file",
-            "scan_sheet",
-            "scan_col",
-            cfg["scan_file"],
-            cfg["scan_sheet"],
-            cfg["scan_col"],
+            f"scan_file_{selection_mode}_{selected_year}",
+            f"scan_sheet_{selection_mode}_{selected_year}",
+            f"scan_col_{selection_mode}_{selected_year}",
+            eff_cfg["scan_file"],
+            eff_cfg["scan_sheet"],
+            eff_cfg["scan_col"],
         )
 
     if st.button("Save Configuration & Open View Page", type="primary"):
         st.session_state.audit_config = {
+            "selection_mode": selection_mode,
             "year_name": selected_year,
             "acc_file": acc_file,
             "acc_sheet": acc_sheet,
@@ -406,7 +496,7 @@ else:
         or not cfg["scan_col"]
     ):
         st.info(
-            "Open the **Admin Page**, pick a **Year Folder**, and select your **e-Accession Register** and **Physically Scanned Books** sheets."
+            "Open the **Admin Page**, pick a **Year Folder**, choose **Select All** or **As Required**, and configure your sheets."
         )
         st.stop()
 
@@ -426,6 +516,7 @@ else:
         st.stop()
 
     st.caption(
+        f"Mode: **{cfg.get('selection_mode', 'As Required')}** | "
         f"Year: **{cfg['year_name']}** | "
         f"Accession: **{cfg['acc_file']} ({cfg['acc_sheet']} → {cfg['acc_col']})** | "
         f"Scans: **{cfg['scan_file']} ({cfg['scan_sheet']} → {cfg['scan_col']})**"
