@@ -7,6 +7,9 @@ from googleapiclient.http import MediaIoBaseDownload
 
 st.set_page_config(page_title="Stock Verification - View & Admin", layout="wide")
 
+FOLDER_MIME = "application/vnd.google-apps.folder"
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
 
 def clean_id(series: pd.Series) -> pd.Series:
     return (
@@ -26,12 +29,28 @@ def get_drive_service():
     return build("drive", "v3", credentials=creds, cache_discovery=False)
 
 
-@st.cache_data(ttl=3600, show_spinner="Loading Excel files from Google Drive...")
-def fetch_drive_xlsx_files(folder_id: str, _cache_bust: int = 0) -> dict[str, bytes]:
+@st.cache_data(ttl=3600, show_spinner="Loading year folders from Google Drive...")
+def list_year_folders(root_folder_id: str, _cache_bust: int = 0) -> dict[str, str]:
     service = get_drive_service()
     query = (
-        f"'{folder_id}' in parents and trashed = false and "
-        "mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'"
+        f"'{root_folder_id}' in parents and trashed = false and "
+        f"mimeType = '{FOLDER_MIME}'"
+    )
+    results = (
+        service.files()
+        .list(q=query, fields="files(id, name)", pageSize=100)
+        .execute()
+    )
+    folders = {item["name"]: item["id"] for item in results.get("files", [])}
+    return dict(sorted(folders.items(), reverse=True))
+
+
+@st.cache_data(ttl=3600, show_spinner="Loading Excel files for selected year...")
+def fetch_year_xlsx_files(year_folder_id: str, _cache_bust: int = 0) -> dict[str, bytes]:
+    service = get_drive_service()
+    query = (
+        f"'{year_folder_id}' in parents and trashed = false and "
+        f"mimeType = '{XLSX_MIME}'"
     )
     results = (
         service.files()
@@ -48,11 +67,17 @@ def fetch_drive_xlsx_files(folder_id: str, _cache_bust: int = 0) -> dict[str, by
             _, done = downloader.next_chunk()
         fh.seek(0)
         files_data[item["name"]] = fh.getvalue()
-    return files_data
+    return dict(sorted(files_data.items()))
 
 
-def bytes_to_df(raw_bytes: bytes) -> pd.DataFrame:
-    return pd.read_excel(io.BytesIO(raw_bytes), dtype=str)
+@st.cache_data(ttl=3600, show_spinner="Reading Excel sheet names...")
+def get_sheet_names(raw_bytes: bytes) -> list[str]:
+    with pd.ExcelFile(io.BytesIO(raw_bytes), engine="openpyxl") as xl:
+        return xl.sheet_names
+
+
+def load_xlsx_sheet(raw_bytes: bytes, sheet_name: str) -> pd.DataFrame:
+    return pd.read_excel(io.BytesIO(raw_bytes), sheet_name=sheet_name, dtype=str, engine="openpyxl")
 
 
 def run_reconciliation(
@@ -103,55 +128,58 @@ def run_reconciliation(
     return acc_clean, df_unreg
 
 
-# Session state defaults
+# Session state initialization
 if "cache_bust" not in st.session_state:
     st.session_state.cache_bust = 0
 if "admin_authenticated" not in st.session_state:
     st.session_state.admin_authenticated = False
 if "active_page" not in st.session_state:
     st.session_state.active_page = "View Page"
-if "drive_config" not in st.session_state:
-    st.session_state.drive_config = {
+if "audit_config" not in st.session_state:
+    st.session_state.audit_config = {
+        "year_name": None,
         "acc_file": None,
+        "acc_sheet": None,
         "acc_col": None,
         "chk_file": None,
+        "chk_sheet": None,
         "chk_col": None,
         "weed_file": None,
+        "weed_sheet": None,
         "weed_col": None,
         "scan_file": None,
+        "scan_sheet": None,
         "scan_col": None,
     }
 
-# Load files from Google Drive
-folder_id = st.secrets.get("GDRIVE_FOLDER_ID", "")
-drive_files = {}
+root_folder_id = st.secrets.get("GDRIVE_FOLDER_ID", "")
+year_folders = {}
 drive_error = None
-if folder_id and "gcp_service_account" in st.secrets:
+
+if root_folder_id and "gcp_service_account" in st.secrets:
     try:
-        drive_files = fetch_drive_xlsx_files(folder_id, _cache_bust=st.session_state.cache_bust)
+        year_folders = list_year_folders(root_folder_id, _cache_bust=st.session_state.cache_bust)
     except Exception as exc:
         drive_error = str(exc)
 else:
     drive_error = "Missing GDRIVE_FOLDER_ID or gcp_service_account in st.secrets."
 
-file_options = ["-- None --"] + sorted(drive_files.keys())
-
-# Top Page Switcher
-col_nav1, col_nav2, _ = st.columns([1.2, 1.2, 4.6])
-with col_nav1:
+# Top Navigation Bar
+nav1, nav2, _ = st.columns([1.2, 1.2, 4.6])
+with nav1:
     if st.button("View Page", use_container_width=True):
         st.session_state.active_page = "View Page"
-with col_nav2:
+with nav2:
     if st.button("Admin Page", use_container_width=True):
         st.session_state.active_page = "Admin Page"
 
 st.divider()
 
 # ==========================================
-# ADMIN PAGE (File Mapping & Cache Control)
+# ADMIN PAGE (Year Folder, File & Sheet Mapping)
 # ==========================================
 if st.session_state.active_page == "Admin Page":
-    st.title("Admin Page — Stock Verification Configuration")
+    st.title("Admin Page — Year Folder & Excel Sheet Setup")
 
     if not st.session_state.admin_authenticated:
         passcode = st.text_input("Enter Admin Passcode", type="password")
@@ -164,108 +192,192 @@ if st.session_state.active_page == "Admin Page":
                 st.error("Incorrect admin passcode.")
         st.stop()
 
-    col_top1, col_top2 = st.columns([2, 1])
-    with col_top1:
-        st.success("Admin session active.")
-    with col_top2:
+    top_l, top_r = st.columns([3, 1])
+    with top_l:
+        st.success("Admin session unlocked.")
+    with top_r:
         if st.button("Lock Admin Page"):
             st.session_state.admin_authenticated = False
             st.rerun()
 
     if drive_error:
-        st.error(f"Google Drive connection issue: {drive_error}")
+        st.error(f"Google Drive connection error: {drive_error}")
         st.stop()
 
-    if st.button("Refresh Files from Google Drive"):
-        fetch_drive_xlsx_files.clear()
+    if st.button("Refresh Drive Folders & Sheets"):
+        list_year_folders.clear()
+        fetch_year_xlsx_files.clear()
+        get_sheet_names.clear()
         st.session_state.cache_bust += 1
         st.rerun()
 
-    if not drive_files:
-        st.warning("No .xlsx files found in the connected Google Drive folder.")
+    if not year_folders:
+        st.warning("No year subfolders found inside the Stock Verification Google Drive folder.")
         st.stop()
 
-    cfg = st.session_state.drive_config
+    cfg = st.session_state.audit_config
+    year_list = list(year_folders.keys())
+    default_year_idx = year_list.index(cfg["year_name"]) if cfg["year_name"] in year_list else 0
+    selected_year = st.selectbox("Select Year Folder", year_list, index=default_year_idx)
 
-    def idx_for(saved_name):
-        return file_options.index(saved_name) if saved_name in file_options else 0
+    year_files = fetch_year_xlsx_files(
+        year_folders[selected_year], _cache_bust=st.session_state.cache_bust
+    )
+    if not year_files:
+        st.warning(f"No .xlsx files found inside year folder '{selected_year}'.")
+        st.stop()
 
-    c1, c2 = st.columns(2)
-    with c1:
-        acc_file = st.selectbox("1. e-Accession Register (.xlsx)", file_options, index=idx_for(cfg["acc_file"]))
-        acc_df = bytes_to_df(drive_files[acc_file]) if acc_file != "-- None --" else pd.DataFrame()
-        acc_cols = list(acc_df.columns) if not acc_df.empty else []
-        acc_col = st.selectbox(
-            "e-Accession ID Column",
-            acc_cols,
-            index=acc_cols.index(cfg["acc_col"]) if cfg["acc_col"] in acc_cols else 0,
-        ) if acc_cols else None
+    file_choices = ["-- None --"] + list(year_files.keys())
 
-        chk_file = st.selectbox("2. Checked-Out Books (.xlsx)", file_options, index=idx_for(cfg["chk_file"]))
-        chk_df = bytes_to_df(drive_files[chk_file]) if chk_file != "-- None --" else pd.DataFrame()
-        chk_cols = list(chk_df.columns) if not chk_df.empty else []
-        chk_col = st.selectbox(
-            "Checked-Out ID Column",
-            chk_cols,
-            index=chk_cols.index(cfg["chk_col"]) if cfg["chk_col"] in chk_cols else 0,
-        ) if chk_cols else None
+    def file_idx(saved_val):
+        return file_choices.index(saved_val) if saved_val in file_choices else 0
 
-    with c2:
-        weed_file = st.selectbox("3. Weed-Out Books (.xlsx)", file_options, index=idx_for(cfg["weed_file"]))
-        weed_df = bytes_to_df(drive_files[weed_file]) if weed_file != "-- None --" else pd.DataFrame()
-        weed_cols = list(weed_df.columns) if not weed_df.empty else []
-        weed_col = st.selectbox(
-            "Weed-Out ID Column",
-            weed_cols,
-            index=weed_cols.index(cfg["weed_col"]) if cfg["weed_col"] in weed_cols else 0,
-        ) if weed_cols else None
+    def render_source_picker(
+        title: str,
+        file_key: str,
+        sheet_key: str,
+        col_key: str,
+        saved_file: str | None,
+        saved_sheet: str | None,
+        saved_col: str | None,
+    ):
+        st.markdown(f"**{title}**")
+        chosen_file = st.selectbox("Excel File (.xlsx)", file_choices, index=file_idx(saved_file), key=file_key)
+        if chosen_file == "-- None --":
+            return None, None, None, pd.DataFrame()
 
-        scan_file = st.selectbox("4. Physically Scanned Books (.xlsx)", file_options, index=idx_for(cfg["scan_file"]))
-        scan_df = bytes_to_df(drive_files[scan_file]) if scan_file != "-- None --" else pd.DataFrame()
-        scan_cols = list(scan_df.columns) if not scan_df.empty else []
-        scan_col = st.selectbox(
-            "Physical Scan ID Column",
-            scan_cols,
-            index=scan_cols.index(cfg["scan_col"]) if cfg["scan_col"] in scan_cols else 0,
-        ) if scan_cols else None
+        raw_bytes = year_files[chosen_file]
+        sheets = get_sheet_names(raw_bytes)
+        s_idx = sheets.index(saved_sheet) if saved_sheet in sheets else 0
+        chosen_sheet = st.selectbox("Excel Sheet", sheets, index=s_idx, key=sheet_key)
 
-    if st.button("Save Configuration & Open View Page", type="primary"):
-        st.session_state.drive_config = {
-            "acc_file": None if acc_file == "-- None --" else acc_file,
+        df = load_xlsx_sheet(raw_bytes, chosen_sheet)
+        cols = list(df.columns)
+        if not cols:
+            st.warning("Selected sheet has no columns.")
+            return chosen_file, chosen_sheet, None, pd.DataFrame()
+
+        c_idx = cols.index(saved_col) if saved_col in cols else 0
+        chosen_col = st.selectbox("Accession / Barcode Column", cols, index=c_idx, key=col_key)
+        return chosen_file, chosen_sheet, chosen_col, df
+
+    col_left, col_right = st.columns(2)
+    with col_left:
+        acc_file, acc_sheet, acc_col, _ = render_source_picker(
+            "1. e-Accession Register",
+            "acc_file",
+            "acc_sheet",
+            "acc_col",
+            cfg["acc_file"],
+            cfg["acc_sheet"],
+            cfg["acc_col"],
+        )
+        st.divider()
+        chk_file, chk_sheet, chk_col, _ = render_source_picker(
+            "2. Checked-Out Books",
+            "chk_file",
+            "chk_sheet",
+            "chk_col",
+            cfg["chk_file"],
+            cfg["chk_sheet"],
+            cfg["chk_col"],
+        )
+
+    with col_right:
+        weed_file, weed_sheet, weed_col, _ = render_source_picker(
+            "3. Weed-Out Books",
+            "weed_file",
+            "weed_sheet",
+            "weed_col",
+            cfg["weed_file"],
+            cfg["weed_sheet"],
+            cfg["weed_col"],
+        )
+        st.divider()
+        scan_file, scan_sheet, scan_col, _ = render_source_picker(
+            "4. Physically Scanned Books",
+            "scan_file",
+            "scan_sheet",
+            "scan_col",
+            cfg["scan_file"],
+            cfg["scan_sheet"],
+            cfg["scan_col"],
+        )
+
+    if st.button("Save Year & Sheet Mapping & Open View Page", type="primary"):
+        st.session_state.audit_config = {
+            "year_name": selected_year,
+            "acc_file": acc_file,
+            "acc_sheet": acc_sheet,
             "acc_col": acc_col,
-            "chk_file": None if chk_file == "-- None --" else chk_file,
+            "chk_file": chk_file,
+            "chk_sheet": chk_sheet,
             "chk_col": chk_col,
-            "weed_file": None if weed_file == "-- None --" else weed_file,
+            "weed_file": weed_file,
+            "weed_sheet": weed_sheet,
             "weed_col": weed_col,
-            "scan_file": None if scan_file == "-- None --" else scan_file,
+            "scan_file": scan_file,
+            "scan_sheet": scan_sheet,
             "scan_col": scan_col,
         }
         st.session_state.active_page = "View Page"
         st.rerun()
 
 # ==========================================
-# VIEW PAGE (Results, Filters & Audit Export)
+# VIEW PAGE (Audit Results & Excel Export)
 # ==========================================
 else:
     st.title("View Page — Stock Verification & Missing Books")
 
     if drive_error:
-        st.error(f"Google Drive connection issue: {drive_error}")
+        st.error(f"Google Drive connection error: {drive_error}")
         st.stop()
 
-    cfg = st.session_state.drive_config
-    if not cfg["acc_file"] or not cfg["scan_file"] or not cfg["acc_col"] or not cfg["scan_col"]:
-        st.info("Open the **Admin Page** and select the **e-Accession Register** and **Physically Scanned Books** files from Google Drive to run verification.")
+    cfg = st.session_state.audit_config
+    if (
+        not cfg["year_name"]
+        or not cfg["acc_file"]
+        or not cfg["acc_sheet"]
+        or not cfg["acc_col"]
+        or not cfg["scan_file"]
+        or not cfg["scan_sheet"]
+        or not cfg["scan_col"]
+    ):
+        st.info(
+            "Open the **Admin Page**, choose a **Year Folder**, and map the **e-Accession Register** and **Physically Scanned Books** sheets."
+        )
         st.stop()
 
-    if cfg["acc_file"] not in drive_files or cfg["scan_file"] not in drive_files:
-        st.warning("One or more configured Google Drive files were renamed or removed. Refresh files on the **Admin Page**.")
+    if cfg["year_name"] not in year_folders:
+        st.warning(f"Year folder '{cfg['year_name']}' was not found. Refresh on the **Admin Page**.")
         st.stop()
 
-    df_acc = bytes_to_df(drive_files[cfg["acc_file"]])
-    df_scan = bytes_to_df(drive_files[cfg["scan_file"]])
-    df_chk = bytes_to_df(drive_files[cfg["chk_file"]]) if cfg["chk_file"] in drive_files else pd.DataFrame()
-    df_weed = bytes_to_df(drive_files[cfg["weed_file"]]) if cfg["weed_file"] in drive_files else pd.DataFrame()
+    year_files = fetch_year_xlsx_files(
+        year_folders[cfg["year_name"]], _cache_bust=st.session_state.cache_bust
+    )
+    if cfg["acc_file"] not in year_files or cfg["scan_file"] not in year_files:
+        st.warning("Configured Excel files for this year were renamed or removed. Update on the **Admin Page**.")
+        st.stop()
+
+    st.caption(
+        f"Year: **{cfg['year_name']}** | "
+        f"Accession: **{cfg['acc_file']} ({cfg['acc_sheet']})** | "
+        f"Scans: **{cfg['scan_file']} ({cfg['scan_sheet']})**"
+    )
+
+    df_acc = load_xlsx_sheet(year_files[cfg["acc_file"]], cfg["acc_sheet"])
+    df_scan = load_xlsx_sheet(year_files[cfg["scan_file"]], cfg["scan_sheet"])
+
+    df_chk = (
+        load_xlsx_sheet(year_files[cfg["chk_file"]], cfg["chk_sheet"])
+        if cfg["chk_file"] in year_files and cfg["chk_sheet"]
+        else pd.DataFrame()
+    )
+    df_weed = (
+        load_xlsx_sheet(year_files[cfg["weed_file"]], cfg["weed_sheet"])
+        if cfg["weed_file"] in year_files and cfg["weed_sheet"]
+        else pd.DataFrame()
+    )
 
     reconciled_df, df_unreg = run_reconciliation(
         df_acc=df_acc,
@@ -330,8 +442,8 @@ else:
         )
 
     st.download_button(
-        label="Download Stock Verification Excel Report",
+        label=f"Download {cfg['year_name']} Stock Verification Report (.xlsx)",
         data=output.getvalue(),
-        file_name="Stock_Verification_Audit_Report.xlsx",
+        file_name=f"Stock_Verification_{cfg['year_name']}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
