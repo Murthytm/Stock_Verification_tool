@@ -1,12 +1,15 @@
 import io
 import pandas as pd
 import streamlit as st
-from google.oauth2 import service_account
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseDownload
 
-st.set_page_config(page_title="Cloud Stock Verification Tool", layout="wide")
+st.set_page_config(page_title="Library Stock Verification Tool", layout="wide")
 st.title("Library Stock Verification & Missing Books Identifier")
+
+
+def load_uploaded_file(uploaded_file) -> pd.DataFrame:
+    if uploaded_file.name.lower().endswith(".csv"):
+        return pd.read_csv(uploaded_file, dtype=str)
+    return pd.read_excel(uploaded_file, dtype=str)
 
 
 def clean_id(series: pd.Series) -> pd.Series:
@@ -19,96 +22,20 @@ def clean_id(series: pd.Series) -> pd.Series:
     )
 
 
-def get_drive_service():
-    creds = service_account.Credentials.from_service_account_info(
-        dict(st.secrets["gcp_service_account"]),
-        scopes=["https://www.googleapis.com/auth/drive.readonly"],
-    )
-    return build("drive", "v3", credentials=creds, cache_discovery=False)
-
-
-@st.cache_data(ttl=3600, show_spinner="Fetching Excel files from Google Drive...")
-def fetch_drive_xlsx_files(folder_id: str, _cache_bust: int = 0) -> dict[str, bytes]:
-    service = get_drive_service()
-    query = (
-        f"'{folder_id}' in parents and trashed = false and "
-        "mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'"
-    )
-    results = (
-        service.files()
-        .list(q=query, fields="files(id, name, modifiedTime)", pageSize=50)
-        .execute()
-    )
-    files_data = {}
-    for item in results.get("files", []):
-        request = service.files().get_media(fileId=item["id"])
-        fh = io.BytesIO()
-        downloader = MediaIoBaseDownload(fh, request)
-        done = False
-        while not done:
-            _, done = downloader.next_chunk()
-        fh.seek(0)
-        files_data[item["name"]] = fh.getvalue()
-    return files_data
-
-
-def bytes_to_df(raw_bytes: bytes) -> pd.DataFrame:
-    return pd.read_excel(io.BytesIO(raw_bytes), dtype=str)
-
-
-if "cache_bust" not in st.session_state:
-    st.session_state.cache_bust = 0
-if "admin_unlocked" not in st.session_state:
-    st.session_state.admin_unlocked = False
-
 with st.sidebar:
-    st.header("Admin Data Refresh")
-    passcode_input = st.text_input("Admin Passcode", type="password")
-    if st.button("Unlock Admin Controls"):
-        expected_code = st.secrets.get("ADMIN_PASSCODE", "")
-        if expected_code and passcode_input == expected_code:
-            st.session_state.admin_unlocked = True
-            st.success("Admin access unlocked.")
-        else:
-            st.session_state.admin_unlocked = False
-            st.error("Invalid passcode.")
+    st.header("1. Upload Files")
+    acc_file = st.file_uploader("e-Accession Register (.xlsx / .csv)", type=["xlsx", "csv"])
+    chk_file = st.file_uploader("Checked-Out Books (.xlsx / .csv)", type=["xlsx", "csv"])
+    weed_file = st.file_uploader("Weed-Out Books (.xlsx / .csv)", type=["xlsx", "csv"])
+    scan_file = st.file_uploader("Physically Scanned Books (.xlsx / .csv)", type=["xlsx", "csv"])
 
-    if st.session_state.admin_unlocked:
-        if st.button("Refresh Drive Cache Now"):
-            fetch_drive_xlsx_files.clear()
-            st.session_state.cache_bust += 1
-            st.rerun()
+if acc_file and scan_file:
+    df_acc = load_uploaded_file(acc_file)
+    df_scan = load_uploaded_file(scan_file)
+    df_chk = load_uploaded_file(chk_file) if chk_file else pd.DataFrame()
+    df_weed = load_uploaded_file(weed_file) if weed_file else pd.DataFrame()
 
-    st.header("1. Select Source Files")
-    drive_files = {}
-    folder_id = st.secrets.get("GDRIVE_FOLDER_ID", "")
-    if folder_id and "gcp_service_account" in st.secrets:
-        try:
-            drive_files = fetch_drive_xlsx_files(
-                folder_id, _cache_bust=st.session_state.cache_bust
-            )
-        except Exception as exc:
-            st.warning(f"Google Drive read issue: {exc}")
-
-    file_names = sorted(drive_files.keys())
-
-    def pick_source(label: str, fallback_key: str):
-        if file_names:
-            choice = st.selectbox(label, options=["-- Upload Manually --"] + file_names, key=f"sel_{fallback_key}")
-            if choice != "-- Upload Manually --":
-                return bytes_to_df(drive_files[choice]), choice
-        up = st.file_uploader(f"{label} (.xlsx)", type=["xlsx"], key=f"up_{fallback_key}")
-        if up is not None:
-            return pd.read_excel(up, dtype=str), up.name
-        return pd.DataFrame(), None
-
-    df_acc, acc_name = pick_source("e-Accession Register", "acc")
-    df_chk, chk_name = pick_source("Checked-Out Books", "chk")
-    df_weed, weed_name = pick_source("Weed-Out Books", "weed")
-    df_scan, scan_name = pick_source("Physically Scanned Books", "scan")
-
-if not df_acc.empty and not df_scan.empty:
-    st.subheader("2. Map Accession Number / Barcode Columns")
+    st.subheader("2. Map ID / Accession Columns")
     c1, c2, c3, c4 = st.columns(4)
     with c1:
         acc_col = st.selectbox("e-Accession ID Column", df_acc.columns)
@@ -171,7 +98,7 @@ if not df_acc.empty and not df_scan.empty:
     k5.metric("Missing / Untraced", f"{missing_cnt:,}")
     k6.metric("Anomalies / Unregistered", f"{anomaly_cnt + len(df_unregistered):,}")
 
-    st.subheader("4. Inspect & Export Audit Report")
+    st.subheader("4. Filter & Download Report")
     status_filter = st.selectbox(
         "Filter Status",
         ["All"] + sorted(df_acc_clean["Verification_Status"].unique().tolist()),
@@ -213,4 +140,4 @@ if not df_acc.empty and not df_scan.empty:
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 else:
-    st.info("Select or upload at least the **e-Accession Register** and **Physically Scanned Books** files to run reconciliation.")
+    st.info("Upload at least the **e-Accession Register** and **Physically Scanned Books** files in the sidebar.")
