@@ -10,6 +10,10 @@ st.set_page_config(page_title="Stock Verification - View & Admin", layout="wide"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
+DEFAULT_ACC_COL = "Accession Number - Total"
+DEFAULT_CHK_COL = "Current Checke out Books"
+DEFAULT_WEED_COL = "Weeded Out books"
+
 
 def clean_id(series: pd.Series) -> pd.Series:
     return (
@@ -19,6 +23,16 @@ def clean_id(series: pd.Series) -> pd.Series:
         .str.strip()
         .str.upper()
     )
+
+
+def resolve_col_index(cols: list[str], preferred_name: str, saved_name: str | None) -> int:
+    if saved_name and saved_name in cols:
+        return cols.index(saved_name)
+    pref_norm = preferred_name.strip().lower()
+    for idx, col in enumerate(cols):
+        if str(col).strip().lower() == pref_norm:
+            return idx
+    return 0
 
 
 def get_drive_service():
@@ -77,7 +91,9 @@ def get_sheet_names(raw_bytes: bytes) -> list[str]:
 
 
 def load_xlsx_sheet(raw_bytes: bytes, sheet_name: str) -> pd.DataFrame:
-    return pd.read_excel(io.BytesIO(raw_bytes), sheet_name=sheet_name, dtype=str, engine="openpyxl")
+    return pd.read_excel(
+        io.BytesIO(raw_bytes), sheet_name=sheet_name, dtype=str, engine="openpyxl"
+    )
 
 
 def run_reconciliation(
@@ -95,8 +111,16 @@ def run_reconciliation(
     acc_clean = acc_clean[acc_clean["_KEY"] != ""].drop_duplicates(subset=["_KEY"])
 
     scanned_set = set(clean_id(df_scan[scan_col])) - {""}
-    checked_set = set(clean_id(df_chk[chk_col])) - {""} if (not df_chk.empty and chk_col) else set()
-    weeded_set = set(clean_id(df_weed[weed_col])) - {""} if (not df_weed.empty and weed_col) else set()
+    checked_set = (
+        set(clean_id(df_chk[chk_col])) - {""}
+        if (not df_chk.empty and chk_col and chk_col in df_chk.columns)
+        else set()
+    )
+    weeded_set = (
+        set(clean_id(df_weed[weed_col])) - {""}
+        if (not df_weed.empty and weed_col and weed_col in df_weed.columns)
+        else set()
+    )
 
     def classify_book(key: str) -> str:
         is_scanned = key in scanned_set
@@ -140,13 +164,13 @@ if "audit_config" not in st.session_state:
         "year_name": None,
         "acc_file": None,
         "acc_sheet": None,
-        "acc_col": None,
+        "acc_col": DEFAULT_ACC_COL,
         "chk_file": None,
         "chk_sheet": None,
-        "chk_col": None,
+        "chk_col": DEFAULT_CHK_COL,
         "weed_file": None,
         "weed_sheet": None,
-        "weed_col": None,
+        "weed_col": DEFAULT_WEED_COL,
         "scan_file": None,
         "scan_sheet": None,
         "scan_col": None,
@@ -158,7 +182,9 @@ drive_error = None
 
 if root_folder_id and "gcp_service_account" in st.secrets:
     try:
-        year_folders = list_year_folders(root_folder_id, _cache_bust=st.session_state.cache_bust)
+        year_folders = list_year_folders(
+            root_folder_id, _cache_bust=st.session_state.cache_bust
+        )
     except Exception as exc:
         drive_error = str(exc)
 else:
@@ -176,10 +202,10 @@ with nav2:
 st.divider()
 
 # ==========================================
-# ADMIN PAGE (Year Folder, File & Sheet Mapping)
+# ADMIN PAGE (Year Folder, File & Sheet Setup)
 # ==========================================
 if st.session_state.active_page == "Admin Page":
-    st.title("Admin Page — Year Folder & Excel Sheet Setup")
+    st.title("Admin Page — Stock Verification Setup")
 
     if not st.session_state.admin_authenticated:
         passcode = st.text_input("Enter Admin Passcode", type="password")
@@ -212,12 +238,14 @@ if st.session_state.active_page == "Admin Page":
         st.rerun()
 
     if not year_folders:
-        st.warning("No year subfolders found inside the Stock Verification Google Drive folder.")
+        st.warning("No year subfolders found inside the Stock Verification folder.")
         st.stop()
 
     cfg = st.session_state.audit_config
     year_list = list(year_folders.keys())
-    default_year_idx = year_list.index(cfg["year_name"]) if cfg["year_name"] in year_list else 0
+    default_year_idx = (
+        year_list.index(cfg["year_name"]) if cfg["year_name"] in year_list else 0
+    )
     selected_year = st.selectbox("Select Year Folder", year_list, index=default_year_idx)
 
     year_files = fetch_year_xlsx_files(
@@ -234,6 +262,7 @@ if st.session_state.active_page == "Admin Page":
 
     def render_source_picker(
         title: str,
+        preferred_col: str,
         file_key: str,
         sheet_key: str,
         col_key: str,
@@ -242,9 +271,11 @@ if st.session_state.active_page == "Admin Page":
         saved_col: str | None,
     ):
         st.markdown(f"**{title}**")
-        chosen_file = st.selectbox("Excel File (.xlsx)", file_choices, index=file_idx(saved_file), key=file_key)
+        chosen_file = st.selectbox(
+            "Excel File (.xlsx)", file_choices, index=file_idx(saved_file), key=file_key
+        )
         if chosen_file == "-- None --":
-            return None, None, None, pd.DataFrame()
+            return None, None, None
 
         raw_bytes = year_files[chosen_file]
         sheets = get_sheet_names(raw_bytes)
@@ -255,16 +286,17 @@ if st.session_state.active_page == "Admin Page":
         cols = list(df.columns)
         if not cols:
             st.warning("Selected sheet has no columns.")
-            return chosen_file, chosen_sheet, None, pd.DataFrame()
+            return chosen_file, chosen_sheet, None
 
-        c_idx = cols.index(saved_col) if saved_col in cols else 0
-        chosen_col = st.selectbox("Accession / Barcode Column", cols, index=c_idx, key=col_key)
-        return chosen_file, chosen_sheet, chosen_col, df
+        c_idx = resolve_col_index(cols, preferred_col, saved_col)
+        chosen_col = st.selectbox("Column Name", cols, index=c_idx, key=col_key)
+        return chosen_file, chosen_sheet, chosen_col
 
     col_left, col_right = st.columns(2)
     with col_left:
-        acc_file, acc_sheet, acc_col, _ = render_source_picker(
+        acc_file, acc_sheet, acc_col = render_source_picker(
             "1. e-Accession Register",
+            DEFAULT_ACC_COL,
             "acc_file",
             "acc_sheet",
             "acc_col",
@@ -273,8 +305,9 @@ if st.session_state.active_page == "Admin Page":
             cfg["acc_col"],
         )
         st.divider()
-        chk_file, chk_sheet, chk_col, _ = render_source_picker(
-            "2. Checked-Out Books",
+        chk_file, chk_sheet, chk_col = render_source_picker(
+            "2. Current Checked-Out Books",
+            DEFAULT_CHK_COL,
             "chk_file",
             "chk_sheet",
             "chk_col",
@@ -284,8 +317,9 @@ if st.session_state.active_page == "Admin Page":
         )
 
     with col_right:
-        weed_file, weed_sheet, weed_col, _ = render_source_picker(
-            "3. Weed-Out Books",
+        weed_file, weed_sheet, weed_col = render_source_picker(
+            "3. Weeded-Out Books",
+            DEFAULT_WEED_COL,
             "weed_file",
             "weed_sheet",
             "weed_col",
@@ -294,8 +328,9 @@ if st.session_state.active_page == "Admin Page":
             cfg["weed_col"],
         )
         st.divider()
-        scan_file, scan_sheet, scan_col, _ = render_source_picker(
+        scan_file, scan_sheet, scan_col = render_source_picker(
             "4. Physically Scanned Books",
+            DEFAULT_ACC_COL,
             "scan_file",
             "scan_sheet",
             "scan_col",
@@ -304,7 +339,7 @@ if st.session_state.active_page == "Admin Page":
             cfg["scan_col"],
         )
 
-    if st.button("Save Year & Sheet Mapping & Open View Page", type="primary"):
+    if st.button("Save Configuration & Open View Page", type="primary"):
         st.session_state.audit_config = {
             "year_name": selected_year,
             "acc_file": acc_file,
@@ -344,25 +379,29 @@ else:
         or not cfg["scan_col"]
     ):
         st.info(
-            "Open the **Admin Page**, choose a **Year Folder**, and map the **e-Accession Register** and **Physically Scanned Books** sheets."
+            "Open the **Admin Page**, pick a **Year Folder**, and select your **e-Accession Register** and **Physically Scanned Books** sheets."
         )
         st.stop()
 
     if cfg["year_name"] not in year_folders:
-        st.warning(f"Year folder '{cfg['year_name']}' was not found. Refresh on the **Admin Page**.")
+        st.warning(
+            f"Year folder '{cfg['year_name']}' was not found. Refresh on the **Admin Page**."
+        )
         st.stop()
 
     year_files = fetch_year_xlsx_files(
         year_folders[cfg["year_name"]], _cache_bust=st.session_state.cache_bust
     )
     if cfg["acc_file"] not in year_files or cfg["scan_file"] not in year_files:
-        st.warning("Configured Excel files for this year were renamed or removed. Update on the **Admin Page**.")
+        st.warning(
+            "Configured Excel files for this year were renamed or removed. Update on the **Admin Page**."
+        )
         st.stop()
 
     st.caption(
         f"Year: **{cfg['year_name']}** | "
-        f"Accession: **{cfg['acc_file']} ({cfg['acc_sheet']})** | "
-        f"Scans: **{cfg['scan_file']} ({cfg['scan_sheet']})**"
+        f"Accession: **{cfg['acc_file']} ({cfg['acc_sheet']} → {cfg['acc_col']})** | "
+        f"Scans: **{cfg['scan_file']} ({cfg['scan_sheet']} → {cfg['scan_col']})**"
     )
 
     df_acc = load_xlsx_sheet(year_files[cfg["acc_file"]], cfg["acc_sheet"])
@@ -391,8 +430,12 @@ else:
     )
 
     total_books = len(reconciled_df)
-    verified_cnt = (reconciled_df["Verification_Status"] == "Verified: Present on Shelf").sum()
-    checked_cnt = (reconciled_df["Verification_Status"] == "Accounted: Checked Out").sum()
+    verified_cnt = (
+        reconciled_df["Verification_Status"] == "Verified: Present on Shelf"
+    ).sum()
+    checked_cnt = (
+        reconciled_df["Verification_Status"] == "Accounted: Checked Out"
+    ).sum()
     weeded_cnt = (reconciled_df["Verification_Status"] == "Accounted: Weeded Out").sum()
     missing_cnt = (reconciled_df["Verification_Status"] == "Missing / Untraced").sum()
     anomaly_cnt = reconciled_df["Verification_Status"].str.startswith("Anomaly").sum()
@@ -432,9 +475,9 @@ else:
         reconciled_df[reconciled_df["Verification_Status"] == "Missing / Untraced"].drop(
             columns=["_KEY"]
         ).to_excel(writer, sheet_name="Missing_Books", index=False)
-        reconciled_df[reconciled_df["Verification_Status"].str.startswith("Anomaly")].drop(
-            columns=["_KEY"]
-        ).to_excel(writer, sheet_name="Anomalies", index=False)
+        reconciled_df[
+            reconciled_df["Verification_Status"].str.startswith("Anomaly")
+        ].drop(columns=["_KEY"]).to_excel(writer, sheet_name="Anomalies", index=False)
         if not df_unreg.empty:
             df_unreg.to_excel(writer, sheet_name="Unregistered_Scans", index=False)
         reconciled_df.drop(columns=["_KEY"]).to_excel(
