@@ -1,4 +1,5 @@
 import io
+import re
 import pandas as pd
 import streamlit as st
 from google.oauth2 import service_account
@@ -18,6 +19,16 @@ DEFAULT_ACC_COL = "Accession Number - Total"
 DEFAULT_CHK_COL = "Current Checke out Books"
 DEFAULT_WEED_COL = "Weeded Out books"
 
+SERIES_DISPLAY_MAP = {
+    "A": 'SEROES "A"',
+    "ASB": "ASB",
+    "AC": "AAC",
+    "LA": "ASOLA",
+    "L": "ASL",
+    "C": "SERIED C",
+    "D": "DONATION",
+}
+
 
 def clean_id(series: pd.Series) -> pd.Series:
     return (
@@ -27,6 +38,38 @@ def clean_id(series: pd.Series) -> pd.Series:
         .str.strip()
         .str.upper()
     )
+
+
+def classify_series(key: str) -> str:
+    """
+    Maps accession numbers to:
+      A -> SEROES "A"
+      ASB -> ASB
+      AC -> AAC
+      LA -> ASOLA
+      L -> ASL
+      C -> SERIED C
+      D -> DONATION
+    Checks multi-letter prefixes before single-letter prefixes.
+    """
+    if not key:
+        return "Unclassified"
+
+    # Match leading letters (e.g., 'ASB-102' -> 'ASB', 'LA004' -> 'LA', 'A12' -> 'A')
+    m = re.match(r"^([A-Z]+)", key)
+    prefix = m.group(1) if m else ""
+
+    # Ordered longest/most-specific first to avoid prefix collisions
+    ordered_codes = ["ASB", "AC", "LA", "A", "L", "C", "D"]
+    for code in ordered_codes:
+        if prefix == code or prefix.startswith(code):
+            return SERIES_DISPLAY_MAP[code]
+
+    # Also check embedded tokens like '-D-' for donation codes
+    if "-D-" in key or "DONATION" in key:
+        return SERIES_DISPLAY_MAP["D"]
+
+    return "Other / Numeric"
 
 
 def resolve_col_index(cols: list[str], preferred_name: str, saved_name: str | None) -> int:
@@ -132,8 +175,14 @@ def load_xlsx_sheet(raw_bytes: bytes, sheet_name: str) -> pd.DataFrame:
     )
 
 
-def build_select_all_config(selected_year: str, year_files: dict[str, bytes]) -> dict:
+def auto_build_config(
+    selected_year: str,
+    year_files: dict[str, bytes],
+    mode: str = "Select All",
+    existing_cfg: dict | None = None,
+) -> dict:
     names = list(year_files.keys())
+    existing_cfg = existing_cfg or {}
 
     def match_file(keywords: list[str], fallback_idx: int) -> str | None:
         if not names:
@@ -144,32 +193,48 @@ def build_select_all_config(selected_year: str, year_files: dict[str, bytes]) ->
                 return name
         return names[min(fallback_idx, len(names) - 1)]
 
-    def sheet_and_col(fname: str | None, preferred_col: str):
+    def sheet_and_col(fname: str | None, preferred_col: str, saved_sheet: str | None = None, saved_col: str | None = None):
         if not fname or fname not in year_files:
             return None, preferred_col
         sheets = get_sheet_names(year_files[fname])
-        sname = sheets[0] if sheets else None
+        sname = saved_sheet if saved_sheet in sheets else (sheets[0] if sheets else None)
         if not sname:
             return None, preferred_col
         df = load_xlsx_sheet(year_files[fname], sname)
         cols = list(df.columns)
         if not cols:
             return sname, preferred_col
-        c_idx = resolve_col_index(cols, preferred_col, None)
+        c_idx = resolve_col_index(cols, preferred_col, saved_col)
         return sname, cols[c_idx]
 
-    acc_f = match_file(["accession", "master", "e-acc", "e_acc"], 0)
-    chk_f = match_file(["check", "issue", "circ"], 1)
-    weed_f = match_file(["weed", "withdraw", "discard"], 2)
-    scan_f = match_file(["scan", "physical", "stock", "verify", "audit"], 3)
+    acc_f = (
+        existing_cfg.get("acc_file")
+        if existing_cfg.get("acc_file") in year_files
+        else match_file(["accession", "master", "e-acc", "e_acc", "total"], 0)
+    )
+    chk_f = (
+        existing_cfg.get("chk_file")
+        if existing_cfg.get("chk_file") in year_files
+        else match_file(["check", "issue", "circ"], 1)
+    )
+    weed_f = (
+        existing_cfg.get("weed_file")
+        if existing_cfg.get("weed_file") in year_files
+        else match_file(["weed", "withdraw", "discard"], 2)
+    )
+    scan_f = (
+        existing_cfg.get("scan_file")
+        if existing_cfg.get("scan_file") in year_files
+        else match_file(["scan", "physical", "stock", "verify", "audit"], 3 if len(names) > 3 else 0)
+    )
 
-    acc_s, acc_c = sheet_and_col(acc_f, DEFAULT_ACC_COL)
-    chk_s, chk_c = sheet_and_col(chk_f, DEFAULT_CHK_COL)
-    weed_s, weed_c = sheet_and_col(weed_f, DEFAULT_WEED_COL)
-    scan_s, scan_c = sheet_and_col(scan_f, DEFAULT_ACC_COL)
+    acc_s, acc_c = sheet_and_col(acc_f, DEFAULT_ACC_COL, existing_cfg.get("acc_sheet"), existing_cfg.get("acc_col"))
+    chk_s, chk_c = sheet_and_col(chk_f, DEFAULT_CHK_COL, existing_cfg.get("chk_sheet"), existing_cfg.get("chk_col"))
+    weed_s, weed_c = sheet_and_col(weed_f, DEFAULT_WEED_COL, existing_cfg.get("weed_sheet"), existing_cfg.get("weed_col"))
+    scan_s, scan_c = sheet_and_col(scan_f, DEFAULT_ACC_COL, existing_cfg.get("scan_sheet"), existing_cfg.get("scan_col"))
 
     return {
-        "selection_mode": "Select All",
+        "selection_mode": mode,
         "year_name": selected_year,
         "acc_file": acc_f,
         "acc_sheet": acc_s,
@@ -199,6 +264,7 @@ def run_reconciliation(
     acc_clean = df_acc.copy()
     acc_clean["_KEY"] = clean_id(acc_clean[acc_col])
     acc_clean = acc_clean[acc_clean["_KEY"] != ""].drop_duplicates(subset=["_KEY"])
+    acc_clean["Series"] = acc_clean["_KEY"].apply(classify_series)
 
     scanned_set = set(clean_id(df_scan[scan_col])) - {""}
     checked_set = (
@@ -236,6 +302,7 @@ def run_reconciliation(
     df_unreg = pd.DataFrame(
         {
             "Scanned_ID": unregistered_ids,
+            "Series": [classify_series(x) for x in unregistered_ids],
             "Verification_Status": "Unregistered Barcode (Not in Accession Register)",
         }
     )
@@ -252,22 +319,7 @@ if "active_page" not in st.session_state:
 if "status_banner" not in st.session_state:
     st.session_state.status_banner = None
 if "audit_config" not in st.session_state:
-    st.session_state.audit_config = {
-        "selection_mode": "As Required",
-        "year_name": None,
-        "acc_file": None,
-        "acc_sheet": None,
-        "acc_col": DEFAULT_ACC_COL,
-        "chk_file": None,
-        "chk_sheet": None,
-        "chk_col": DEFAULT_CHK_COL,
-        "weed_file": None,
-        "weed_sheet": None,
-        "weed_col": DEFAULT_WEED_COL,
-        "scan_file": None,
-        "scan_sheet": None,
-        "scan_col": None,
-    }
+    st.session_state.audit_config = {}
 
 root_folder_id = st.secrets.get("GDRIVE_FOLDER_ID", "")
 year_folders = {}
@@ -282,6 +334,29 @@ if root_folder_id and "gcp_service_account" in st.secrets:
         drive_error = str(exc)
 else:
     drive_error = "Missing GDRIVE_FOLDER_ID or gcp_service_account in st.secrets."
+
+# Auto-populate active configuration if empty or after refresh so View Page never goes blank
+if year_folders and not drive_error:
+    default_yr = (
+        st.session_state.audit_config.get("year_name")
+        if st.session_state.audit_config.get("year_name") in year_folders
+        else ("sv2026" if "sv2026" in year_folders else next(iter(year_folders.keys())))
+    )
+    yr_files_auto, _ = fetch_year_xlsx_files(
+        year_folders[default_yr], _cache_bust=st.session_state.cache_bust
+    )
+    if yr_files_auto and (
+        not st.session_state.audit_config.get("acc_file")
+        or not st.session_state.audit_config.get("scan_file")
+        or st.session_state.audit_config.get("acc_file") not in yr_files_auto
+        or st.session_state.audit_config.get("scan_file") not in yr_files_auto
+    ):
+        st.session_state.audit_config = auto_build_config(
+            default_yr,
+            yr_files_auto,
+            mode=st.session_state.audit_config.get("selection_mode", "Select All"),
+            existing_cfg=st.session_state.audit_config,
+        )
 
 # Top Header & Navigation Bar
 h_left, h_right = st.columns([4, 2])
@@ -332,7 +407,6 @@ if st.session_state.active_page == "Admin Page":
                     st.error("Incorrect admin passcode.")
         st.stop()
 
-    # Action Toolbar (Instant In-App Refresh, No Browser Reload Needed)
     act1, act2, act3 = st.columns([2, 2, 1.5])
     with act1:
         if st.button("Refresh Drive Folders & Sheets", use_container_width=True):
@@ -340,8 +414,9 @@ if st.session_state.active_page == "Admin Page":
             fetch_year_xlsx_files.clear()
             get_sheet_names.clear()
             st.session_state.cache_bust += 1
+            st.session_state.audit_config = {}
             st.session_state.status_banner = (
-                f"Refreshed from Google Drive (Sync #{st.session_state.cache_bust})."
+                f"Refreshed and auto-reloaded from Google Drive (Sync #{st.session_state.cache_bust})."
             )
             st.rerun()
     with act2:
@@ -364,19 +439,17 @@ if st.session_state.active_page == "Admin Page":
     cfg = st.session_state.audit_config
     year_list = list(year_folders.keys())
     default_year_idx = (
-        year_list.index(cfg["year_name"]) if cfg["year_name"] in year_list else 0
+        year_list.index(cfg.get("year_name")) if cfg.get("year_name") in year_list else 0
     )
 
     with st.container(border=True):
         col_y, col_m = st.columns([1.4, 1.6])
         with col_y:
-            selected_year = st.selectbox(
-                "Year Folder", year_list, index=default_year_idx
-            )
+            selected_year = st.selectbox("Year Folder", year_list, index=default_year_idx)
         with col_m:
-            mode_options = ["As Required", "Select All"]
+            mode_options = ["Select All", "As Required"]
             default_mode_idx = (
-                mode_options.index(cfg.get("selection_mode", "As Required"))
+                mode_options.index(cfg.get("selection_mode", "Select All"))
                 if cfg.get("selection_mode") in mode_options
                 else 0
             )
@@ -396,16 +469,14 @@ if st.session_state.active_page == "Admin Page":
             st.info("Other items found in this folder: " + ", ".join(other_items))
         st.stop()
 
-    if selection_mode == "Select All":
-        eff_cfg = build_select_all_config(selected_year, year_files)
-    else:
-        eff_cfg = cfg
+    eff_cfg = (
+        auto_build_config(selected_year, year_files, mode="Select All")
+        if selection_mode == "Select All"
+        else auto_build_config(selected_year, year_files, mode="As Required", existing_cfg=cfg)
+    )
 
-    # Admin Summary KPIs
     mapped_count = sum(
-        1
-        for k in ["acc_file", "chk_file", "weed_file", "scan_file"]
-        if eff_cfg.get(k)
+        1 for k in ["acc_file", "chk_file", "weed_file", "scan_file"] if eff_cfg.get(k)
     )
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Year Folders", f"{len(year_folders):,}")
@@ -498,33 +569,12 @@ if st.session_state.active_page == "Admin Page":
             eff_cfg["scan_col"],
         )
 
-    # Current Mapping Overview Table
     mapping_preview = pd.DataFrame(
         [
-            {
-                "Source": "e-Accession Register",
-                "File": acc_file or "—",
-                "Sheet": acc_sheet or "—",
-                "Column": acc_col or "—",
-            },
-            {
-                "Source": "Current Checked-Out Books",
-                "File": chk_file or "—",
-                "Sheet": chk_sheet or "—",
-                "Column": chk_col or "—",
-            },
-            {
-                "Source": "Weeded-Out Books",
-                "File": weed_file or "—",
-                "Sheet": weed_sheet or "—",
-                "Column": weed_col or "—",
-            },
-            {
-                "Source": "Physically Scanned Books",
-                "File": scan_file or "—",
-                "Sheet": scan_sheet or "—",
-                "Column": scan_col or "—",
-            },
+            {"Source": "e-Accession Register", "File": acc_file or "—", "Sheet": acc_sheet or "—", "Column": acc_col or "—"},
+            {"Source": "Current Checked-Out Books", "File": chk_file or "—", "Sheet": chk_sheet or "—", "Column": chk_col or "—"},
+            {"Source": "Weeded-Out Books", "File": weed_file or "—", "Sheet": weed_sheet or "—", "Column": weed_col or "—"},
+            {"Source": "Physically Scanned Books", "File": scan_file or "—", "Sheet": scan_sheet or "—", "Column": scan_col or "—"},
         ]
     )
     st.dataframe(mapping_preview, use_container_width=True, hide_index=True)
@@ -574,7 +624,7 @@ if st.session_state.active_page == "Admin Page":
             st.rerun()
 
 # ==========================================
-# VIEW PAGE (Audit Dashboard)
+# VIEW PAGE (Complete Audit Dashboard + Filters)
 # ==========================================
 else:
     st.subheader("Stock Verification & Missing Books Dashboard")
@@ -585,36 +635,23 @@ else:
 
     cfg = st.session_state.audit_config
     if (
-        not cfg["year_name"]
-        or not cfg["acc_file"]
-        or not cfg["acc_sheet"]
-        or not cfg["acc_col"]
-        or not cfg["scan_file"]
-        or not cfg["scan_sheet"]
-        or not cfg["scan_col"]
+        not cfg.get("year_name")
+        or not cfg.get("acc_file")
+        or not cfg.get("acc_sheet")
+        or not cfg.get("acc_col")
+        or not cfg.get("scan_file")
+        or not cfg.get("scan_sheet")
+        or not cfg.get("scan_col")
     ):
-        st.info(
-            "Open the **Admin Page**, choose a **Year Folder**, select **Select All** or **As Required**, and save your sheet configuration."
-        )
-        st.stop()
-
-    if cfg["year_name"] not in year_folders:
-        st.warning(
-            f"Year folder '{cfg['year_name']}' was not found. Refresh on the **Admin Page**."
-        )
+        st.info("No spreadsheets found yet. Open **Admin Page** or click **Refresh** once files are added to Drive.")
         st.stop()
 
     year_files, _ = fetch_year_xlsx_files(
         year_folders[cfg["year_name"]], _cache_bust=st.session_state.cache_bust
     )
-    if cfg["acc_file"] not in year_files or cfg["scan_file"] not in year_files:
-        st.warning(
-            "Configured Excel files for this year were renamed or removed. Update on the **Admin Page**."
-        )
-        st.stop()
 
     st.caption(
-        f"Mode: **{cfg.get('selection_mode', 'As Required')}** | "
+        f"Mode: **{cfg.get('selection_mode', 'Select All')}** | "
         f"Year: **{cfg['year_name']}** | "
         f"Accession: **{cfg['acc_file']} ({cfg['acc_sheet']} → {cfg['acc_col']})** | "
         f"Scans: **{cfg['scan_file']} ({cfg['scan_sheet']} → {cfg['scan_col']})**"
@@ -625,12 +662,12 @@ else:
 
     df_chk = (
         load_xlsx_sheet(year_files[cfg["chk_file"]], cfg["chk_sheet"])
-        if cfg["chk_file"] in year_files and cfg["chk_sheet"]
+        if cfg.get("chk_file") in year_files and cfg.get("chk_sheet")
         else pd.DataFrame()
     )
     df_weed = (
         load_xlsx_sheet(year_files[cfg["weed_file"]], cfg["weed_sheet"])
-        if cfg["weed_file"] in year_files and cfg["weed_sheet"]
+        if cfg.get("weed_file") in year_files and cfg.get("weed_sheet")
         else pd.DataFrame()
     )
 
@@ -640,21 +677,44 @@ else:
         df_scan=df_scan,
         scan_col=cfg["scan_col"],
         df_chk=df_chk,
-        chk_col=cfg["chk_col"],
+        chk_col=cfg.get("chk_col"),
         df_weed=df_weed,
-        weed_col=cfg["weed_col"],
+        weed_col=cfg.get("weed_col"),
     )
 
-    total_books = len(reconciled_df)
-    verified_cnt = (
-        reconciled_df["Verification_Status"] == "Verified: Present on Shelf"
-    ).sum()
-    checked_cnt = (
-        reconciled_df["Verification_Status"] == "Accounted: Checked Out"
-    ).sum()
-    weeded_cnt = (reconciled_df["Verification_Status"] == "Accounted: Weeded Out").sum()
-    missing_cnt = (reconciled_df["Verification_Status"] == "Missing / Untraced").sum()
-    anomaly_cnt = reconciled_df["Verification_Status"].str.startswith("Anomaly").sum()
+    # Filter Controls
+    with st.container(border=True):
+        st.markdown("**Dashboard Filters**")
+        f1, f2, f3 = st.columns([1.4, 1.4, 1.2])
+        with f1:
+            status_options = ["All"] + sorted(reconciled_df["Verification_Status"].unique().tolist())
+            status_filter = st.selectbox("Verification Status", status_options)
+        with f2:
+            series_options = ["All"] + sorted(reconciled_df["Series"].unique().tolist())
+            series_filter = st.selectbox("Accession Series", series_options)
+        with f3:
+            search_query = st.text_input("Search Accession / Text", placeholder="e.g. A102 or title")
+
+    filtered_df = reconciled_df.copy()
+    if status_filter != "All":
+        filtered_df = filtered_df[filtered_df["Verification_Status"] == status_filter]
+    if series_filter != "All":
+        filtered_df = filtered_df[filtered_df["Series"] == series_filter]
+    if search_query.strip():
+        q = search_query.strip().lower()
+        mask = filtered_df.apply(
+            lambda r: r.astype(str).str.lower().str.contains(q, na=False).any(),
+            axis=1,
+        )
+        filtered_df = filtered_df[mask]
+
+    # Top KPIs (computed on filtered selection)
+    total_books = len(filtered_df)
+    verified_cnt = (filtered_df["Verification_Status"] == "Verified: Present on Shelf").sum()
+    checked_cnt = (filtered_df["Verification_Status"] == "Accounted: Checked Out").sum()
+    weeded_cnt = (filtered_df["Verification_Status"] == "Accounted: Weeded Out").sum()
+    missing_cnt = (filtered_df["Verification_Status"] == "Missing / Untraced").sum()
+    anomaly_cnt = filtered_df["Verification_Status"].str.startswith("Anomaly").sum()
 
     k1, k2, k3, k4, k5, k6 = st.columns(6)
     k1.metric("Total Accessioned", f"{total_books:,}")
@@ -664,39 +724,43 @@ else:
     k5.metric("Missing / Untraced", f"{missing_cnt:,}")
     k6.metric("Anomalies / Unregistered", f"{anomaly_cnt + len(df_unreg):,}")
 
-    # Status breakdown bar/table
+    # Status Breakdown & Series Breakdown
     summary_df = (
-        reconciled_df["Verification_Status"]
+        filtered_df["Verification_Status"]
         .value_counts()
         .rename_axis("Status")
         .reset_index(name="Book_Count")
     )
     summary_df["Share (%)"] = (
-        (summary_df["Book_Count"] / total_books * 100).round(2)
-        if total_books > 0
-        else 0.0
+        (summary_df["Book_Count"] / total_books * 100).round(2) if total_books > 0 else 0.0
     )
+
+    series_summary_df = (
+        filtered_df.groupby(["Series", "Verification_Status"])
+        .size()
+        .unstack(fill_value=0)
+    )
+    series_summary_df["Total"] = series_summary_df.sum(axis=1)
+    series_summary_df = series_summary_df.sort_values("Total", ascending=False).reset_index()
 
     c_chart, c_tbl = st.columns([1.4, 1.6])
     with c_chart:
         with st.container(border=True):
             st.markdown("**Verification Breakdown by Status**")
-            st.bar_chart(summary_df.set_index("Status")["Book_Count"], height=220)
+            if not summary_df.empty:
+                st.bar_chart(summary_df.set_index("Status")["Book_Count"], height=230)
+            else:
+                st.info("No records match the current filter.")
     with c_tbl:
         with st.container(border=True):
             st.markdown("**Audit Summary Table**")
-            st.dataframe(summary_df, use_container_width=True, hide_index=True, height=220)
+            st.dataframe(summary_df, use_container_width=True, hide_index=True, height=230)
 
-    status_filter = st.selectbox(
-        "Filter Records by Verification Status",
-        ["All"] + sorted(reconciled_df["Verification_Status"].unique().tolist()),
-    )
+    with st.container(border=True):
+        st.markdown("**Series-Wise Breakdown (SEROES \"A\", ASB, AAC, ASOLA, ASL, SERIED C, DONATION)**")
+        st.dataframe(series_summary_df, use_container_width=True, hide_index=True)
 
-    view_df = reconciled_df.drop(columns=["_KEY"])
-    if status_filter != "All":
-        view_df = view_df[view_df["Verification_Status"] == status_filter]
-
-    st.dataframe(view_df, use_container_width=True, height=380)
+    st.dataframe(filtered_df.drop(columns=["_KEY"]), use_container_width=True, height=380)
 
     if not df_unreg.empty:
         with st.expander(f"Unregistered Scanned Barcodes ({len(df_unreg)})"):
@@ -705,6 +769,7 @@ else:
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         summary_df.to_excel(writer, sheet_name="Audit_Summary", index=False)
+        series_summary_df.to_excel(writer, sheet_name="Series_Summary", index=False)
         reconciled_df[reconciled_df["Verification_Status"] == "Missing / Untraced"].drop(
             columns=["_KEY"]
         ).to_excel(writer, sheet_name="Missing_Books", index=False)
@@ -713,8 +778,8 @@ else:
         ].drop(columns=["_KEY"]).to_excel(writer, sheet_name="Anomalies", index=False)
         if not df_unreg.empty:
             df_unreg.to_excel(writer, sheet_name="Unregistered_Scans", index=False)
-        reconciled_df.drop(columns=["_KEY"]).to_excel(
-            writer, sheet_name="Full_Reconciliation", index=False
+        filtered_df.drop(columns=["_KEY"]).to_excel(
+            writer, sheet_name="Filtered_Reconciliation", index=False
         )
 
     st.download_button(
