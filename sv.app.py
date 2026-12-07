@@ -5,7 +5,10 @@ from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 
-st.set_page_config(page_title="Stock Verification - View & Admin", layout="wide")
+st.set_page_config(
+    page_title="Stock Verification Dashboard — Admin & View",
+    layout="wide",
+)
 
 FOLDER_MIME = "application/vnd.google-apps.folder"
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -246,6 +249,8 @@ if "admin_authenticated" not in st.session_state:
     st.session_state.admin_authenticated = False
 if "active_page" not in st.session_state:
     st.session_state.active_page = "View Page"
+if "status_banner" not in st.session_state:
+    st.session_state.status_banner = None
 if "audit_config" not in st.session_state:
     st.session_state.audit_config = {
         "selection_mode": "As Required",
@@ -278,52 +283,79 @@ if root_folder_id and "gcp_service_account" in st.secrets:
 else:
     drive_error = "Missing GDRIVE_FOLDER_ID or gcp_service_account in st.secrets."
 
-# Top Navigation Bar
-nav1, nav2, _ = st.columns([1.2, 1.2, 4.6])
-with nav1:
-    if st.button("View Page", use_container_width=True):
-        st.session_state.active_page = "View Page"
-with nav2:
-    if st.button("Admin Page", use_container_width=True):
-        st.session_state.active_page = "Admin Page"
+# Top Header & Navigation Bar
+h_left, h_right = st.columns([4, 2])
+with h_left:
+    st.markdown("### Stock Verification Control Center")
+with h_right:
+    nav1, nav2 = st.columns(2)
+    with nav1:
+        if st.button(
+            "View Page",
+            use_container_width=True,
+            type="primary" if st.session_state.active_page == "View Page" else "secondary",
+        ):
+            st.session_state.active_page = "View Page"
+            st.rerun()
+    with nav2:
+        if st.button(
+            "Admin Page",
+            use_container_width=True,
+            type="primary" if st.session_state.active_page == "Admin Page" else "secondary",
+        ):
+            st.session_state.active_page = "Admin Page"
+            st.rerun()
+
+if st.session_state.status_banner:
+    st.success(st.session_state.status_banner)
+    st.session_state.status_banner = None
 
 st.divider()
 
 # ==========================================
-# ADMIN PAGE
+# ADMIN PAGE (Dashboard UI)
 # ==========================================
 if st.session_state.active_page == "Admin Page":
-    st.title("Admin Page — Stock Verification Setup")
+    st.subheader("Admin Console — Drive Folders, Sheets & Column Mapping")
 
     if not st.session_state.admin_authenticated:
-        passcode = st.text_input("Enter Admin Passcode", type="password")
-        if st.button("Login as Admin"):
-            expected = st.secrets.get("ADMIN_PASSCODE", "")
-            if expected and passcode == expected:
-                st.session_state.admin_authenticated = True
-                st.rerun()
-            else:
-                st.error("Incorrect admin passcode.")
+        with st.container(border=True):
+            st.markdown("#### Admin Authentication")
+            passcode = st.text_input("Enter Admin Passcode", type="password")
+            if st.button("Login to Admin Dashboard", type="primary"):
+                expected = st.secrets.get("ADMIN_PASSCODE", "")
+                if expected and passcode == expected:
+                    st.session_state.admin_authenticated = True
+                    st.session_state.status_banner = "Admin dashboard unlocked."
+                    st.rerun()
+                else:
+                    st.error("Incorrect admin passcode.")
         st.stop()
 
-    top_l, top_r = st.columns([3, 1])
-    with top_l:
-        st.success("Admin session unlocked.")
-    with top_r:
-        if st.button("Lock Admin Page"):
+    # Action Toolbar (Instant In-App Refresh, No Browser Reload Needed)
+    act1, act2, act3 = st.columns([2, 2, 1.5])
+    with act1:
+        if st.button("Refresh Drive Folders & Sheets", use_container_width=True):
+            list_year_folders.clear()
+            fetch_year_xlsx_files.clear()
+            get_sheet_names.clear()
+            st.session_state.cache_bust += 1
+            st.session_state.status_banner = (
+                f"Refreshed from Google Drive (Sync #{st.session_state.cache_bust})."
+            )
+            st.rerun()
+    with act2:
+        if st.button("Go to View Dashboard", use_container_width=True):
+            st.session_state.active_page = "View Page"
+            st.rerun()
+    with act3:
+        if st.button("Lock Admin", use_container_width=True):
             st.session_state.admin_authenticated = False
             st.rerun()
 
     if drive_error:
         st.error(f"Google Drive connection error: {drive_error}")
         st.stop()
-
-    if st.button("Refresh Drive Folders & Sheets"):
-        list_year_folders.clear()
-        fetch_year_xlsx_files.clear()
-        get_sheet_names.clear()
-        st.session_state.cache_bust += 1
-        st.rerun()
 
     if not year_folders:
         st.warning("No year subfolders found inside the Stock Verification folder.")
@@ -335,22 +367,25 @@ if st.session_state.active_page == "Admin Page":
         year_list.index(cfg["year_name"]) if cfg["year_name"] in year_list else 0
     )
 
-    col_y, col_m = st.columns(2)
-    with col_y:
-        selected_year = st.selectbox("Select Year Folder", year_list, index=default_year_idx)
-    with col_m:
-        mode_options = ["As Required", "Select All"]
-        default_mode_idx = (
-            mode_options.index(cfg.get("selection_mode", "As Required"))
-            if cfg.get("selection_mode") in mode_options
-            else 0
-        )
-        selection_mode = st.radio(
-            "Selection Mode",
-            mode_options,
-            index=default_mode_idx,
-            horizontal=True,
-        )
+    with st.container(border=True):
+        col_y, col_m = st.columns([1.4, 1.6])
+        with col_y:
+            selected_year = st.selectbox(
+                "Year Folder", year_list, index=default_year_idx
+            )
+        with col_m:
+            mode_options = ["As Required", "Select All"]
+            default_mode_idx = (
+                mode_options.index(cfg.get("selection_mode", "As Required"))
+                if cfg.get("selection_mode") in mode_options
+                else 0
+            )
+            selection_mode = st.radio(
+                "Selection Mode",
+                mode_options,
+                index=default_mode_idx,
+                horizontal=True,
+            )
 
     year_files, other_items = fetch_year_xlsx_files(
         year_folders[selected_year], _cache_bust=st.session_state.cache_bust
@@ -362,21 +397,28 @@ if st.session_state.active_page == "Admin Page":
         st.stop()
 
     if selection_mode == "Select All":
-        auto_cfg = build_select_all_config(selected_year, year_files)
-        st.info(
-            "All available files and default sheets/columns for "
-            f"**{selected_year}** are pre-selected below. Adjust any field if needed, then click Save."
-        )
-        eff_cfg = auto_cfg
+        eff_cfg = build_select_all_config(selected_year, year_files)
     else:
         eff_cfg = cfg
+
+    # Admin Summary KPIs
+    mapped_count = sum(
+        1
+        for k in ["acc_file", "chk_file", "weed_file", "scan_file"]
+        if eff_cfg.get(k)
+    )
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Year Folders", f"{len(year_folders):,}")
+    m2.metric("Spreadsheets in Year", f"{len(year_files):,}")
+    m3.metric("Active Sources Selected", f"{mapped_count} / 4")
+    m4.metric("Cache Sync Version", f"v{st.session_state.cache_bust}")
 
     file_choices = ["-- None --"] + list(year_files.keys())
 
     def file_idx(saved_val):
         return file_choices.index(saved_val) if saved_val in file_choices else 0
 
-    def render_source_picker(
+    def render_source_card(
         title: str,
         preferred_col: str,
         file_key: str,
@@ -386,100 +428,156 @@ if st.session_state.active_page == "Admin Page":
         saved_sheet: str | None,
         saved_col: str | None,
     ):
-        st.markdown(f"**{title}**")
-        chosen_file = st.selectbox(
-            "Excel File (.xlsx)", file_choices, index=file_idx(saved_file), key=file_key
-        )
-        if chosen_file == "-- None --":
-            return None, None, None
+        with st.container(border=True):
+            st.markdown(f"**{title}**")
+            chosen_file = st.selectbox(
+                "Excel File", file_choices, index=file_idx(saved_file), key=file_key
+            )
+            if chosen_file == "-- None --":
+                st.caption("Status: Not selected")
+                return None, None, None
 
-        raw_bytes = year_files[chosen_file]
-        sheets = get_sheet_names(raw_bytes)
-        s_idx = sheets.index(saved_sheet) if saved_sheet in sheets else 0
-        chosen_sheet = st.selectbox("Excel Sheet", sheets, index=s_idx, key=sheet_key)
+            raw_bytes = year_files[chosen_file]
+            sheets = get_sheet_names(raw_bytes)
+            s_idx = sheets.index(saved_sheet) if saved_sheet in sheets else 0
+            chosen_sheet = st.selectbox("Excel Sheet", sheets, index=s_idx, key=sheet_key)
 
-        df = load_xlsx_sheet(raw_bytes, chosen_sheet)
-        cols = list(df.columns)
-        if not cols:
-            st.warning("Selected sheet has no columns.")
-            return chosen_file, chosen_sheet, None
+            df = load_xlsx_sheet(raw_bytes, chosen_sheet)
+            cols = list(df.columns)
+            if not cols:
+                st.warning("Selected sheet has no columns.")
+                return chosen_file, chosen_sheet, None
 
-        c_idx = resolve_col_index(cols, preferred_col, saved_col)
-        chosen_col = st.selectbox("Column Name", cols, index=c_idx, key=col_key)
-        return chosen_file, chosen_sheet, chosen_col
+            c_idx = resolve_col_index(cols, preferred_col, saved_col)
+            chosen_col = st.selectbox("ID / Accession Column", cols, index=c_idx, key=col_key)
+            st.caption(f"Rows loaded: {len(df):,}")
+            return chosen_file, chosen_sheet, chosen_col
 
     col_left, col_right = st.columns(2)
     with col_left:
-        acc_file, acc_sheet, acc_col = render_source_picker(
-            "1. e-Accession Register",
+        acc_file, acc_sheet, acc_col = render_source_card(
+            "1. e-Accession Register (Required)",
             DEFAULT_ACC_COL,
-            f"acc_file_{selection_mode}_{selected_year}",
-            f"acc_sheet_{selection_mode}_{selected_year}",
-            f"acc_col_{selection_mode}_{selected_year}",
+            f"acc_file_{selection_mode}_{selected_year}_{st.session_state.cache_bust}",
+            f"acc_sheet_{selection_mode}_{selected_year}_{st.session_state.cache_bust}",
+            f"acc_col_{selection_mode}_{selected_year}_{st.session_state.cache_bust}",
             eff_cfg["acc_file"],
             eff_cfg["acc_sheet"],
             eff_cfg["acc_col"],
         )
-        st.divider()
-        chk_file, chk_sheet, chk_col = render_source_picker(
+        chk_file, chk_sheet, chk_col = render_source_card(
             "2. Current Checked-Out Books",
             DEFAULT_CHK_COL,
-            f"chk_file_{selection_mode}_{selected_year}",
-            f"chk_sheet_{selection_mode}_{selected_year}",
-            f"chk_col_{selection_mode}_{selected_year}",
+            f"chk_file_{selection_mode}_{selected_year}_{st.session_state.cache_bust}",
+            f"chk_sheet_{selection_mode}_{selected_year}_{st.session_state.cache_bust}",
+            f"chk_col_{selection_mode}_{selected_year}_{st.session_state.cache_bust}",
             eff_cfg["chk_file"],
             eff_cfg["chk_sheet"],
             eff_cfg["chk_col"],
         )
 
     with col_right:
-        weed_file, weed_sheet, weed_col = render_source_picker(
+        weed_file, weed_sheet, weed_col = render_source_card(
             "3. Weeded-Out Books",
             DEFAULT_WEED_COL,
-            f"weed_file_{selection_mode}_{selected_year}",
-            f"weed_sheet_{selection_mode}_{selected_year}",
-            f"weed_col_{selection_mode}_{selected_year}",
+            f"weed_file_{selection_mode}_{selected_year}_{st.session_state.cache_bust}",
+            f"weed_sheet_{selection_mode}_{selected_year}_{st.session_state.cache_bust}",
+            f"weed_col_{selection_mode}_{selected_year}_{st.session_state.cache_bust}",
             eff_cfg["weed_file"],
             eff_cfg["weed_sheet"],
             eff_cfg["weed_col"],
         )
-        st.divider()
-        scan_file, scan_sheet, scan_col = render_source_picker(
-            "4. Physically Scanned Books",
+        scan_file, scan_sheet, scan_col = render_source_card(
+            "4. Physically Scanned Books (Required)",
             DEFAULT_ACC_COL,
-            f"scan_file_{selection_mode}_{selected_year}",
-            f"scan_sheet_{selection_mode}_{selected_year}",
-            f"scan_col_{selection_mode}_{selected_year}",
+            f"scan_file_{selection_mode}_{selected_year}_{st.session_state.cache_bust}",
+            f"scan_sheet_{selection_mode}_{selected_year}_{st.session_state.cache_bust}",
+            f"scan_col_{selection_mode}_{selected_year}_{st.session_state.cache_bust}",
             eff_cfg["scan_file"],
             eff_cfg["scan_sheet"],
             eff_cfg["scan_col"],
         )
 
-    if st.button("Save Configuration & Open View Page", type="primary"):
-        st.session_state.audit_config = {
-            "selection_mode": selection_mode,
-            "year_name": selected_year,
-            "acc_file": acc_file,
-            "acc_sheet": acc_sheet,
-            "acc_col": acc_col,
-            "chk_file": chk_file,
-            "chk_sheet": chk_sheet,
-            "chk_col": chk_col,
-            "weed_file": weed_file,
-            "weed_sheet": weed_sheet,
-            "weed_col": weed_col,
-            "scan_file": scan_file,
-            "scan_sheet": scan_sheet,
-            "scan_col": scan_col,
-        }
-        st.session_state.active_page = "View Page"
-        st.rerun()
+    # Current Mapping Overview Table
+    mapping_preview = pd.DataFrame(
+        [
+            {
+                "Source": "e-Accession Register",
+                "File": acc_file or "—",
+                "Sheet": acc_sheet or "—",
+                "Column": acc_col or "—",
+            },
+            {
+                "Source": "Current Checked-Out Books",
+                "File": chk_file or "—",
+                "Sheet": chk_sheet or "—",
+                "Column": chk_col or "—",
+            },
+            {
+                "Source": "Weeded-Out Books",
+                "File": weed_file or "—",
+                "Sheet": weed_sheet or "—",
+                "Column": weed_col or "—",
+            },
+            {
+                "Source": "Physically Scanned Books",
+                "File": scan_file or "—",
+                "Sheet": scan_sheet or "—",
+                "Column": scan_col or "—",
+            },
+        ]
+    )
+    st.dataframe(mapping_preview, use_container_width=True, hide_index=True)
+
+    b1, b2 = st.columns([1.5, 1.5])
+    with b1:
+        if st.button("Save Configuration", use_container_width=True):
+            st.session_state.audit_config = {
+                "selection_mode": selection_mode,
+                "year_name": selected_year,
+                "acc_file": acc_file,
+                "acc_sheet": acc_sheet,
+                "acc_col": acc_col,
+                "chk_file": chk_file,
+                "chk_sheet": chk_sheet,
+                "chk_col": chk_col,
+                "weed_file": weed_file,
+                "weed_sheet": weed_sheet,
+                "weed_col": weed_col,
+                "scan_file": scan_file,
+                "scan_sheet": scan_sheet,
+                "scan_col": scan_col,
+            }
+            st.session_state.status_banner = (
+                f"Saved configuration for year '{selected_year}' ({selection_mode})."
+            )
+            st.rerun()
+    with b2:
+        if st.button("Save & Open View Dashboard", type="primary", use_container_width=True):
+            st.session_state.audit_config = {
+                "selection_mode": selection_mode,
+                "year_name": selected_year,
+                "acc_file": acc_file,
+                "acc_sheet": acc_sheet,
+                "acc_col": acc_col,
+                "chk_file": chk_file,
+                "chk_sheet": chk_sheet,
+                "chk_col": chk_col,
+                "weed_file": weed_file,
+                "weed_sheet": weed_sheet,
+                "weed_col": weed_col,
+                "scan_file": scan_file,
+                "scan_sheet": scan_sheet,
+                "scan_col": scan_col,
+            }
+            st.session_state.active_page = "View Page"
+            st.rerun()
 
 # ==========================================
-# VIEW PAGE
+# VIEW PAGE (Audit Dashboard)
 # ==========================================
 else:
-    st.title("View Page — Stock Verification & Missing Books")
+    st.subheader("Stock Verification & Missing Books Dashboard")
 
     if drive_error:
         st.error(f"Google Drive connection error: {drive_error}")
@@ -496,7 +594,7 @@ else:
         or not cfg["scan_col"]
     ):
         st.info(
-            "Open the **Admin Page**, pick a **Year Folder**, choose **Select All** or **As Required**, and configure your sheets."
+            "Open the **Admin Page**, choose a **Year Folder**, select **Select All** or **As Required**, and save your sheet configuration."
         )
         st.stop()
 
@@ -566,8 +664,31 @@ else:
     k5.metric("Missing / Untraced", f"{missing_cnt:,}")
     k6.metric("Anomalies / Unregistered", f"{anomaly_cnt + len(df_unreg):,}")
 
+    # Status breakdown bar/table
+    summary_df = (
+        reconciled_df["Verification_Status"]
+        .value_counts()
+        .rename_axis("Status")
+        .reset_index(name="Book_Count")
+    )
+    summary_df["Share (%)"] = (
+        (summary_df["Book_Count"] / total_books * 100).round(2)
+        if total_books > 0
+        else 0.0
+    )
+
+    c_chart, c_tbl = st.columns([1.4, 1.6])
+    with c_chart:
+        with st.container(border=True):
+            st.markdown("**Verification Breakdown by Status**")
+            st.bar_chart(summary_df.set_index("Status")["Book_Count"], height=220)
+    with c_tbl:
+        with st.container(border=True):
+            st.markdown("**Audit Summary Table**")
+            st.dataframe(summary_df, use_container_width=True, hide_index=True, height=220)
+
     status_filter = st.selectbox(
-        "Filter by Verification Status",
+        "Filter Records by Verification Status",
         ["All"] + sorted(reconciled_df["Verification_Status"].unique().tolist()),
     )
 
@@ -575,7 +696,7 @@ else:
     if status_filter != "All":
         view_df = view_df[view_df["Verification_Status"] == status_filter]
 
-    st.dataframe(view_df, use_container_width=True, height=400)
+    st.dataframe(view_df, use_container_width=True, height=380)
 
     if not df_unreg.empty:
         with st.expander(f"Unregistered Scanned Barcodes ({len(df_unreg)})"):
@@ -583,12 +704,6 @@ else:
 
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        summary_df = (
-            reconciled_df["Verification_Status"]
-            .value_counts()
-            .rename_axis("Status")
-            .reset_index(name="Book_Count")
-        )
         summary_df.to_excel(writer, sheet_name="Audit_Summary", index=False)
         reconciled_df[reconciled_df["Verification_Status"] == "Missing / Untraced"].drop(
             columns=["_KEY"]
